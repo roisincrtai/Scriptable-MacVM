@@ -113,7 +113,9 @@ sequence inside the VM's process in one round trip:
 |---|---|
 | `click X Y [right\|double]` | screenshot-pixel coordinates |
 | `click "Label" [N]` | find the label on screen (text recognition) and click it |
+| `click? "Label" [MAX]` | click the label if it shows up within MAX seconds (default 1.5); otherwise carry on. For dialogs that may or may not appear |
 | `waittext "Label" [MAX]` | wait until the label appears |
+| `unlock` | wake the display and, if the lock screen is showing, log the guest account in |
 | `settle [MAX]` | wait until the screen stops changing |
 | `type TEXT`, `key CHORD…` | US layout; real modifier keys |
 | `secret password\|user` | type the guest account's password or name from `vm.yaml` without printing it |

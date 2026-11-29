@@ -13,6 +13,7 @@ struct ScriptStep: Codable {
         case wait           // sleep `seconds`
         case settle         // wait until the screen changes (if expected) and then stops changing
         case typeSecret     // type the guest account's "password" or "user" (from vm.yaml)
+        case unlock         // wake the display; if the lock screen shows, log the guest account in
     }
     var op: Op
     var input: InputAction?
@@ -20,6 +21,10 @@ struct ScriptStep: Codable {
     var seconds: Double?
     /// clickText: which match (0 = best).  typeSecret: unused.
     var index: Int?
+    /// clickText / waitText: when the label does not appear in time, carry on
+    /// with the next step instead of failing (for dialogs that may or may not
+    /// be there).
+    var optional: Bool?
 }
 
 /// A recognised line of text, in screenshot pixel coordinates (top-left origin).

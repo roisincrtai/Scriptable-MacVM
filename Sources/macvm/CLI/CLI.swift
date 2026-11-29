@@ -62,6 +62,8 @@ enum CLI {
            click X Y [right|double]   click "Label" [N]   (finds the label on screen)
            key CHORD…   type TEXT   secret password|user   wait SEC   settle [MAX]
            waittext "Label" [MAX]   move X Y   drag X1 Y1 X2 Y2   scroll DY
+           click? "Label" [MAX]   click the label if it shows up within MAX s (default 1.5), else go on
+           unlock                 wake the display and, at the lock screen, log the guest account in
            --ocr prints the resulting screen's text with coordinates
       ocr NAME                               the screen's text with coordinates
 
@@ -791,6 +793,10 @@ enum CLI {
                 return v
             }
             switch op {
+            case "click?":
+                guard let t = args.first else { throw MacVMError("click? needs a label") }
+                steps.append(ScriptStep(op: .clickText, text: t, seconds: args.count > 1 ? try num(1) : 1.5, optional: true))
+            case "unlock": steps.append(ScriptStep(op: .unlock))
             case "click":
                 if let first = args.first, Double(first) == nil {
                     steps.append(ScriptStep(op: .clickText, text: first, index: args.count > 1 ? Int(args[1]) : nil))

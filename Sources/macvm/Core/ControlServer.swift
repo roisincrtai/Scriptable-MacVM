@@ -353,13 +353,14 @@ final class ControlServer {
                     }
                     if found == nil {
                         if Date() > deadline {
+                            if step.optional == true { break }
                             let seen = lastLines.prefix(12).map(\.text).joined(separator: " | ")
                             return fail("\"\(text)\" not found on screen (it shows: \(seen))")
                         }
                         Thread.sleep(forTimeInterval: 0.4)
                     }
                 }
-                guard let match = found else { continue }
+                guard let match = found else { log.append("\"\(text)\" not on screen; skipped"); continue }
                 if step.op == .clickText {
                     if let error = act(InputAction(kind: .click, x: Double(match.x), y: Double(match.y))) { return fail(error) }
                     log[log.count - 1] = "clicked \"\(match.text)\" at \(match.x),\(match.y)"
@@ -372,6 +373,27 @@ final class ControlServer {
                 guard let acct = account ?? nil else { return fail("no guest account in vm.yaml") }
                 if let error = act(InputAction(kind: .type, text: which == "user" ? acct.user : acct.password)) { return fail(error) }
                 log[log.count - 1] = "typed the account \(which == "user" ? "name" : "password")"
+            case .unlock:
+                // A key press wakes a sleeping display; Shift alone types nothing.
+                if let error = act(InputAction(kind: .key, keys: "shift")) { return fail(error) }
+                log.removeLast()
+                Thread.sleep(forTimeInterval: 1.5)
+                var field: OCRLine?
+                if let image = Automation.capture(viewProvider) {
+                    field = Automation.find("Enter Password", in: Automation.recognize(image))
+                }
+                guard let field else { log.append("not locked"); continue }
+                let account: GuestAccount?? = onMain { s in try? s.bundle.loadSettings().guestAccount }
+                guard let acct = account ?? nil else { return fail("locked, and no guest account in vm.yaml") }
+                for input in [InputAction(kind: .click, x: Double(field.x), y: Double(field.y)),
+                              InputAction(kind: .type, text: acct.password),
+                              InputAction(kind: .key, keys: "return")] {
+                    if let error = act(input) { return fail(error) }
+                    log.removeLast()
+                    Thread.sleep(forTimeInterval: 0.4)
+                }
+                Thread.sleep(forTimeInterval: 2.5)
+                log.append("unlocked")
             }
         }
         var reply = ControlReply(ok: true, log: log)

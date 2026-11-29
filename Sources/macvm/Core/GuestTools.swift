@@ -16,6 +16,7 @@ enum GuestTools {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             try write(installAgentScript, to: dir.appendingPathComponent("install-agent.sh"), executable: true)
             try write(enableDriverDevScript, to: dir.appendingPathComponent("enable-driver-dev.sh"), executable: true)
+            try write(ioTraceScript, to: dir.appendingPathComponent("io-trace.d"), executable: false)
             try write(readme, to: dir.appendingPathComponent("README.txt"), executable: false)
 
             let agentDest = dir.appendingPathComponent(agentBinaryName)
@@ -136,6 +137,55 @@ enum GuestTools {
     echo "Login Items & Extensions; approve it once in the guest window."
     """
 
+    /// DTrace script: one line per block I/O request, for watching what the
+    /// kernel sends to a disk while a storage driver is being tested.
+    static let ioTraceScript = #"""
+    /*
+     * io-trace.d: every block I/O request the kernel issues, and how it ends.
+     *
+     *   S <usec> <process>/<thread> dev=<major>,<minor> bytes=<n> block=<n> flags=<hex>
+     *   D <usec> dev=<major>,<minor> bytes=<n> block=<n> err=<errno>
+     *   T <usec> started=<n> done=<n> failed=<n> zero-length=<n>     (once a second)
+     *
+     * Lines that deserve a look are marked "!!": a zero-length request, or one
+     * that failed.  Needs System Integrity Protection disabled in the guest.
+     * Stream it to the host; do not write the output to a guest disk under test:
+     *
+     *   macvm exec NAME -- dtrace -s "/Volumes/My Shared Files/macvm-tools/io-trace.d"
+     *
+     * `ls -l /dev/diskN` shows a disk's major and minor numbers.
+     */
+    #pragma D option quiet
+    #pragma D option switchrate=50hz
+    #pragma D option bufsize=16m
+
+    int started, finished, failed, zero;
+
+    io:::start
+    {
+        started++;
+        zero += args[0]->b_bcount == 0 ? 1 : 0;
+        printf("S %d %s/%d dev=%d,%d bytes=%d block=%d flags=%x%s\n", (timestamp / 1000) % 100000000,
+            execname, tid, args[1]->dev_major, args[1]->dev_minor, args[0]->b_bcount, args[0]->b_blkno,
+            args[0]->b_flags, args[0]->b_bcount == 0 ? " !!" : "");
+    }
+
+    io:::done
+    {
+        finished++;
+        failed += args[0]->b_error != 0 ? 1 : 0;
+        printf("D %d dev=%d,%d bytes=%d block=%d err=%d%s\n", (timestamp / 1000) % 100000000,
+            args[1]->dev_major, args[1]->dev_minor, args[0]->b_bcount, args[0]->b_blkno,
+            args[0]->b_error, args[0]->b_error != 0 ? " !!" : "");
+    }
+
+    tick-1s
+    {
+        printf("T %d started=%d done=%d failed=%d zero-length=%d\n", (timestamp / 1000) % 100000000,
+            started, finished, failed, zero);
+    }
+    """#
+
     static let readme = """
     macvm guest tools (read-only share, rewritten by the host on every boot)
 
@@ -143,6 +193,7 @@ enum GuestTools {
                              the host run commands here (`macvm exec -- …`).
       enable-driver-dev.sh   sudo, once, after `csrutil disable` in Recovery:
                              lets this test guest load ad-hoc-signed dexts.
+      io-trace.d             DTrace script: every block I/O request and its result.
       \(agentBinaryName)      the agent binary install-agent.sh copies.
     """
 }
