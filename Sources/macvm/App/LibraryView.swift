@@ -88,10 +88,14 @@ private struct VMTreeNode: View {
     @State private var expanded = true
 
     var body: some View {
-        if controller.snapshots.isEmpty {
+        let orphans = library.orphanClones(of: controller)
+        if controller.snapshots.isEmpty && orphans.isEmpty {
             row
         } else {
             DisclosureGroup(isExpanded: $expanded) {
+                ForEach(orphans) { clone in
+                    VMTreeNode(controller: clone)
+                }
                 ForEach(segments, id: \.id) { segment in
                     switch segment {
                     case .single(let snap):

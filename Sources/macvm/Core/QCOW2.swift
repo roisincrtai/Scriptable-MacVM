@@ -54,6 +54,11 @@ final class QCOW2Image {
     /// belong to the active tree only (refcounts decide what is shared).
     private var copiedFlags = true
     private var headL1Cache: [String: [UInt64]] = [:]
+    /// Positions where a head stopped sharing a cluster with others: the
+    /// active tree may own it alone now, so its COPIED flag is refreshed
+    /// there once the head's work is done.  (Shared clusters always sit at
+    /// the same position in every tree that shares them.)
+    private var pendingActiveFix: [(l1i: Int, l2i: Int?)] = []
     /// Cross-process lock on the image file, held by DiskRegistry's instance.
     var registryLockFD: Int32 = -1
     private let refTableOffset: UInt64
@@ -427,13 +432,60 @@ final class QCOW2Image {
         l1 = tree
         l1Offset = entry.l1Offset
         copiedFlags = false
-        defer {
+        pendingActiveFix = []
+        var restored = false
+        func restore() {
+            guard !restored else { return }
+            restored = true
             headL1Cache[head] = l1
             l1 = savedL1
             l1Offset = savedOffset
             copiedFlags = true
         }
-        return try body()
+        defer { restore() }
+        let result = try body()
+        restore()
+        let fixes = pendingActiveFix
+        pendingActiveFix = []
+        for f in fixes { try fixActiveFlags(l1i: f.l1i, l2i: f.l2i) }
+        return result
+    }
+
+    /// Recomputes the active tree's COPIED flag for L1[l1i] (and, when that
+    /// table is now the active tree's alone, its entries), or for the one
+    /// L2 entry at (l1i, l2i).  Lock held, active tree in place.
+    private func fixActiveFlags(l1i: Int, l2i: Int?) throws {
+        guard l1i < l1.count else { return }
+        let e = l1[l1i]
+        let off = e & QCOW2Image.offsetMask
+        guard off != 0 else { return }
+        let rc = try refcount(Int(off >> UInt64(clusterBits)))
+        if let l2i {
+            guard rc == 1 else { return }
+            let d = try l2Table(off)[l2i]
+            let host = d & QCOW2Image.offsetMask
+            guard host != 0, d & QCOW2Image.compressedFlag == 0 else { return }
+            let want = (d & ~QCOW2Image.copiedFlag) | (try refcount(Int(host >> UInt64(clusterBits))) == 1 ? QCOW2Image.copiedFlag : 0)
+            if want != d { try setL2Entry(off, l2i, want) }
+            return
+        }
+        let want = off | (rc == 1 ? QCOW2Image.copiedFlag : 0)
+        if want != e { try setL1Entry(l1i, want) }
+        guard rc == 1 else { return }
+        var table = try l2Table(off)
+        var changed = false
+        for j in 0..<l2Entries {
+            let host = table[j] & QCOW2Image.offsetMask
+            guard host != 0, table[j] & QCOW2Image.compressedFlag == 0 else { continue }
+            let w = (table[j] & ~QCOW2Image.copiedFlag) | (try refcount(Int(host >> UInt64(clusterBits))) == 1 ? QCOW2Image.copiedFlag : 0)
+            if w != table[j] { table[j] = w; changed = true }
+        }
+        if changed {
+            var bytes = Data(count: clusterSize)
+            for j in 0..<l2Entries { bytes.putBE64(table[j], at: j * 8) }
+            try QCOW2Image.pwriteAll(fd, bytes, at: off)
+            cacheL2(off, table)
+        }
     }
 
     /// Makes the active disk (or head `head`) identical to the snapshot.
@@ -546,6 +598,27 @@ final class QCOW2Image {
         }
 
         // 2. Punch out free clusters; 3. cut the tail.
+        try punchFreeAndTruncate()
+        progress?(1)
+        result.hostBytesAfter = hostBytes()
+        return result
+    }
+
+    /// Gives back the host space of clusters nothing uses any more (after
+    /// deleting snapshots or clone heads): punches them out and cuts the
+    /// file after the last used cluster.  Contents are unchanged, and it is
+    /// safe while VMs use the image.  Returns host bytes before and after.
+    @discardableResult
+    func reclaimFreeSpace() throws -> (before: UInt64, after: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        guard !readOnly else { throw MacVMError("image is read-only") }
+        let before = hostBytes()
+        try punchFreeAndTruncate()
+        return (before, hostBytes())
+    }
+
+    /// Lock held.
+    private func punchFreeAndTruncate() throws {
         let highest = highestAllocatedIndex()
         var runStart = -1
         func punch(_ from: Int, _ to: Int) throws {      // [from, to)
@@ -567,9 +640,6 @@ final class QCOW2Image {
         }
         freeHint = 0
         if fcntl(fd, F_FULLFSYNC) != 0 { fsync(fd) }
-        progress?(1)
-        result.hostBytesAfter = hostBytes()
-        return result
     }
 
     /// Bytes the file occupies on the host disk (holes excluded).
@@ -721,7 +791,10 @@ final class QCOW2Image {
             try QCOW2Image.pwriteAll(fd, cluster, at: newHost)
         }
         try setL2Entry(l2Off, l2i, newHost | cf)
-        if host != 0 { try adjustRefcount(host, by: -1) }
+        if host != 0 {
+            try adjustRefcount(host, by: -1)
+            if !copiedFlags { pendingActiveFix.append((l1i, l2i)) }
+        }
     }
 
     private func deallocate(_ l1i: Int, _ l2i: Int) throws {
@@ -732,7 +805,10 @@ final class QCOW2Image {
         let l2Off = try writableL2(l1i)
         let host = entry & QCOW2Image.offsetMask
         try setL2Entry(l2Off, l2i, 0)
-        if host != 0 && entry & QCOW2Image.compressedFlag == 0 { try adjustRefcount(host, by: -1) }
+        if host != 0 && entry & QCOW2Image.compressedFlag == 0 {
+            try adjustRefcount(host, by: -1)
+            if !copiedFlags { pendingActiveFix.append((l1i, l2i)) }
+        }
     }
 
     /// L2 table for l1i that this tree owns exclusively (allocating or
@@ -769,6 +845,7 @@ final class QCOW2Image {
         cacheL2(new, copy)
         try setL1Entry(l1i, new | cf)
         try adjustRefcount(off, by: -1)
+        if !copiedFlags { pendingActiveFix.append((l1i, nil)) }
         return new
     }
 

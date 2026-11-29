@@ -211,7 +211,7 @@ enum VMOps {
                 for disk in try bundle.openDisks(s) {
                     for snap in s.snapshots ?? [] where disk.hasSnapshot(snap.name) { try disk.deleteSnapshot(snap.name) }
                     if let head = disk.head, disk.image.hasEntry(head) { try disk.image.deleteSnapshot(name: head) }
-                    try disk.flush()
+                    try disk.image.reclaimFreeSpace()
                 }
             }
             return s.linked != nil

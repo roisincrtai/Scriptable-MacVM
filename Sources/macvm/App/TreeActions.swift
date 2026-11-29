@@ -34,6 +34,15 @@ extension LibraryModel {
         controllers.filter { $0.settings?.linked?.parent == controller.name && $0.settings?.linked?.snapshot == snapshot }
     }
 
+    /// Linked VMs of `controller` whose snapshot has been deleted.
+    func orphanClones(of controller: VMController) -> [VMController] {
+        let names = Set(controller.snapshots.map(\.name))
+        return controllers.filter {
+            guard let link = $0.settings?.linked, link.parent == controller.name else { return false }
+            return !names.contains(link.snapshot)
+        }
+    }
+
     static func snapshotTag(_ controller: VMController, _ name: String) -> String {
         "snapshot\u{1F}\(controller.id)\u{1F}\(name)"
     }

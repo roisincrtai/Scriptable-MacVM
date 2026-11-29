@@ -161,7 +161,7 @@ struct SnapshotStore {
     func delete(_ name: String, disks: [QCOW2Disk]) throws {
         for disk in disks where disk.hasSnapshot(name) {
             try disk.deleteSnapshot(name)
-            try disk.flush()
+            try disk.image.reclaimFreeSpace()          // the host gets the space back now
         }
         try? FileManager.default.removeItem(at: directory(name))
         try bundle.update { s in

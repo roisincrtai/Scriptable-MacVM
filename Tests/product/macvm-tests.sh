@@ -26,7 +26,8 @@ ip_of() { grep -A6 "^network:" "$LIB/$1/vm.yaml" | grep -E "^[[:space:]]+ip:" | 
 gx() { timeout "${3:-60}" "$MACVM" exec "$1" -- sh -c "$2" 2>/dev/null; }
 entries() { "$MACVM" debug qcow2 info "$LIB/$BASE/disk0.qcow2" 2>/dev/null; }
 wait_agent() { local i; for i in $(seq "${2:-120}"); do gx "$1" true 10 && return 0; sleep 1; done; return 1; }
-wait_stopped() { local i; for i in $(seq 60); do M list | grep -qE "^$1\s+stopped" && return 0; sleep 1; done; return 1; }
+wait_stopped() { local i; for i in $(seq 60); do M list | grep -qE "^$1[[:space:]]+(stopped|suspended)" && return 0; sleep 1; done; return 1; }
+app_pid() { pgrep -f "MacVM.app/Contents/MacOS/MacVM" | head -1; }
 cleanup() {
     local v
     for v in mt-c mt-b mt-a mt-x mt-r mt-n1 mt-n2 mt-br; do
@@ -238,11 +239,32 @@ t_concurrent_heads() {
     echo "200 MB each from two clones at once, read back intact"
 }
 
+t_app_survives_dropped_clients() {
+    local before; before=$(app_pid)
+    # Clients that hang up before the reply (timeouts, ^C) must not kill the app.
+    for i in 1 2 3 4 5; do timeout 0.2 "$MACVM" exec mt-a -- sleep 3 >/dev/null 2>&1; timeout 0.1 "$MACVM" status mt-a >/dev/null 2>&1; done
+    sleep 4
+    [ -n "$before" ] && [ "$(app_pid)" = "$before" ] || { echo "MacVM exited (pid $before → $(app_pid))"; return 1; }
+    gx mt-a true 10 || { echo "guest not reachable afterwards"; return 1; }
+    echo "app pid $before kept running through 10 dropped clients"
+}
+
 t_stop_and_check() {
     local v; for v in mt-a mt-n1; do M stop "$v" >/dev/null 2>&1; done
     for v in mt-a mt-n1; do wait_stopped "$v" || { M stop "$v" --force >/dev/null; wait_stopped "$v"; }; done
     M debug qcow2 check "$LIB/$BASE/disk0.qcow2" | grep -q "^OK (0 leaked" || { echo "image check failed after running clones"; return 1; }
     echo "clones stopped; $BASE's image consistent, no leaks"
+}
+
+t_delete_reclaims_space() {
+    # mt-n1 wrote 200 MB of its own; deleting it must give that back at once.
+    local before after
+    before=$(du -k "$LIB/$BASE/disk0.qcow2" | awk '{print $1}')
+    need M delete mt-n1 >/dev/null || return 1
+    after=$(du -k "$LIB/$BASE/disk0.qcow2" | awk '{print $1}')
+    [ $((before - after)) -gt 150000 ] || { echo "only $(( (before - after) / 1024 )) MB given back"; return 1; }
+    M debug qcow2 check "$LIB/$BASE/disk0.qcow2" | grep -q "^OK (0 leaked" || { echo "image check failed"; return 1; }
+    echo "deleting a linked VM gave back $(( (before - after) / 1024 )) MB on the host"
 }
 
 t_bridged_boot() {
@@ -261,6 +283,8 @@ t_bridged_boot() {
 
 echo "macvm product tests: base $BASE, snapshot $SNAP"
 pgrep -fq "MacVM.app/Contents/MacOS/MacVM" || { open -a "$(dirname "$(dirname "$(readlink "$MACVM" || echo "$MACVM")")")/../MacVM.app" 2>/dev/null || true; sleep 4; }
+for i in $(seq 30); do [ -S "$LIB/.macvm-app.sock" ] && break; sleep 1; done
+[ -S "$LIB/.macvm-app.sock" ] || { echo "MacVM is not answering (no $LIB/.macvm-app.sock); is it waiting on a permission prompt?"; exit 2; }
 cleanup
 check engine.qcow2-selftest            t_qcow2_selftest
 check clone.linked                      t_clone_linked
@@ -280,7 +304,9 @@ if [ $OFFLINE -eq 0 ]; then
     check run.suspend-resume            t_suspend_resume
     check run.live-snapshot-resume      t_live_snapshot_resume
     check run.concurrent-clone-writes   t_concurrent_heads
+    check run.app-survives-dropped-clients t_app_survives_dropped_clients
     check run.stop-image-check          t_stop_and_check
+    check run.delete-reclaims-space     t_delete_reclaims_space
     [ "${BRIDGE_TEST:-0}" = 1 ] && check run.bridged-boot t_bridged_boot
 fi
 cleanup

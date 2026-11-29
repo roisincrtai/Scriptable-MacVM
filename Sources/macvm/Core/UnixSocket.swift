@@ -103,6 +103,10 @@ final class UnixServer {
                 if errno == EINTR { continue }
                 return
             }
+            // A client that hangs up before its reply (a script's timeout,
+            // ^C) must not take the whole process down with SIGPIPE.
+            var on: Int32 = 1
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             let handler = self.handler
             Thread.detachNewThread { handler(client) }
         }
