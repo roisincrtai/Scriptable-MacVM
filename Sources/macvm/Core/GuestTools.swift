@@ -5,7 +5,9 @@ import Foundation
 /// guest always sees the agent that matches this host build.
 enum GuestTools {
     static let agentBinaryName = "macvm-guest-agent"
-    static let agentLabel = "io.github.roisincrtai.macvm.guest-agent"
+    static let agentLabel = "com.cetuslab.macvm.guest-agent"
+    /// The label older MacVM builds installed the agent under.
+    static let formerAgentLabel = "io.github.roisincrtai.macvm.guest-agent"
 
     /// Writes the scripts and copies the agent binary.  Never throws: a
     /// missing agent binary only means `install-agent.sh` will complain.
@@ -87,6 +89,10 @@ enum GuestTools {
     chown root:wheel "$PLIST"
     chmod 644 "$PLIST"
 
+    # An agent installed by an older MacVM under its former label would
+    # compete for the same port: remove it.
+    launchctl bootout system/\(formerAgentLabel) 2>/dev/null || true
+    rm -f /Library/LaunchDaemons/\(formerAgentLabel).plist
     launchctl bootout system/\(agentLabel) 2>/dev/null || true
     launchctl bootstrap system "$PLIST"
     launchctl enable system/\(agentLabel)
