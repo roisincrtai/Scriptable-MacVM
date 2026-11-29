@@ -113,6 +113,13 @@ final class ControlServer {
                 case .failure(let error): try client.send(ControlReply(ok: false, message: "\(error)"))
                 }
             case .stop:
+                // A power-button request can sit behind a dialog in the guest;
+                // when the agent is there, a plain `shutdown` is the reliable way.
+                if request.force != true, agentShutdown() {
+                    _ = onMain { s in s.note("stop: guest agent is shutting the guest down") }
+                    try client.send(ControlReply(ok: true, message: "guest is shutting down"))
+                    break
+                }
                 let message = onMain { s -> String in
                     let m = s.stop(force: request.force ?? false)
                     s.note("stop\(request.force == true ? " --force" : ""): \(m)")
@@ -440,6 +447,20 @@ final class ControlServer {
             return .failure(error)
         case nil:
             return .failure(MacVMError("timed out connecting to the guest agent"))
+        }
+    }
+
+    /// Asks the guest agent to run `shutdown -h now`; false when there is no agent.
+    private func agentShutdown() -> Bool {
+        guard case .success(let (connection, channel)) = openAgent() else { return false }
+        defer { connection.close() }
+        do {
+            try channel.send(AgentRequest(op: .exec, exec: ExecRequest(argv: ["/sbin/shutdown", "-h", "now"], timeout: 20)))
+            // The hello frame proves the agent took the request; the guest
+            // may go down before the command's exit frame arrives.
+            return try channel.receive(Frame.self) != nil
+        } catch {
+            return false
         }
     }
 
