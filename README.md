@@ -34,8 +34,8 @@ sources; every product goes into one output directory:
 
 | Path | What |
 |---|---|
-| `<out>/MacVM.app` | the app; the CLI is the same binary |
-| `<out>/bin/macvm` | symlink to `MacVM.app/Contents/MacOS/MacVM` |
+| `<out>/Scriptable MacVM.app` | the app; the CLI is the same binary |
+| `<out>/bin/macvm` | symlink to the app's `Contents/MacOS/MacVM` |
 | `<out>/swiftpm/` | SwiftPM scratch |
 
 Signing is ad-hoc; the virtualization entitlement needs no developer account.
@@ -67,7 +67,7 @@ macOS restore images download to `~/Downloads`, resumably, and are reused.
 
 ## Using it
 
-Open `MacVM.app` to create, install and run VMs in a window. The same from a
+Open `Scriptable MacVM.app` to create, install and run VMs in a window. The same from a
 shell (`macvm help` lists every command; `--json` on `list`, `status` and
 `snapshot list`):
 

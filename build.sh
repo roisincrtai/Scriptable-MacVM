@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds MacVM.app — the SwiftUI app and the CLI are one binary.
+# Builds Scriptable MacVM.app — the SwiftUI app and the CLI are one binary.
 #
 #   ./build.sh            release build
 #   ./build.sh debug      debug build
@@ -12,7 +12,7 @@
 #   otherwise ./build (ignored by git).
 #
 #   <out>/swiftpm/      SwiftPM scratch (objects, intermediate binaries)
-#   <out>/MacVM.app     the app; the CLI is MacVM.app/Contents/MacOS/MacVM
+#   <out>/Scriptable MacVM.app  the app; the CLI is its Contents/MacOS/MacVM
 #   <out>/bin/macvm     symlink to that binary, for scripts
 #
 # MACVM_ICON=path/to/icon.svg selects the app icon (default: share/icon icon 2).
@@ -36,8 +36,8 @@ SCRATCH="$OUT/swiftpm"
 swift build --package-path "$SRC" --scratch-path "$SCRATCH" -c "$CONFIG"
 BIN="$(swift build --package-path "$SRC" --scratch-path "$SCRATCH" -c "$CONFIG" --show-bin-path)"
 
-APP="$OUT/MacVM.app"
-/bin/rm -rf "$APP"
+APP="$OUT/Scriptable MacVM.app"
+/bin/rm -rf "$APP" "$OUT/MacVM.app"     # (the bundle's former name)
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$SRC/Info.plist" "$APP/Contents/Info.plist"
 # App icon: icon 2 by default (see share/icon/README.md); MACVM_ICON picks another SVG.
@@ -53,7 +53,7 @@ codesign --force --sign - --entitlements "$SRC/macvm.entitlements" "$APP"
 codesign --verify --strict "$APP"
 
 mkdir -p "$OUT/bin"
-ln -sfn "../MacVM.app/Contents/MacOS/MacVM" "$OUT/bin/macvm"
+ln -sfn "../Scriptable MacVM.app/Contents/MacOS/MacVM" "$OUT/bin/macvm"
 
 echo "app: $APP"
 echo "cli: $OUT/bin/macvm help"

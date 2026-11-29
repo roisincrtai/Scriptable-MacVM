@@ -7,7 +7,7 @@ struct MacVMApp: App {
     @StateObject private var library = LibraryModel.shared
 
     var body: some Scene {
-        WindowGroup("MacVM", id: "library") {
+        WindowGroup("Scriptable MacVM", id: "library") {
             LibraryView()
                 .environmentObject(library)
                 .frame(minWidth: 820, minHeight: 560)
