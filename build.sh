@@ -1,0 +1,59 @@
+#!/bin/bash
+# Builds MacVM.app — the SwiftUI app and the CLI are one binary.
+#
+#   ./build.sh            release build
+#   ./build.sh debug      debug build
+#
+# Nothing is built next to the sources.  Every build product goes into one
+# output directory:
+#
+#   MACVM_BUILD_DIR, if set;
+#   otherwise <superproject>/build/macvm when this checkout is a git submodule;
+#   otherwise ./build (ignored by git).
+#
+#   <out>/swiftpm/      SwiftPM scratch (objects, intermediate binaries)
+#   <out>/MacVM.app     the app; the CLI is MacVM.app/Contents/MacOS/MacVM
+#   <out>/bin/macvm     symlink to that binary, for scripts
+#
+# MACVM_ICON=path/to/icon.svg selects the app icon (default: share/icon icon 2).
+#
+# Use this script rather than plain `swift build`, which would create
+# .build here and produce a binary without the virtualization entitlement.
+# Signing is ad-hoc ("-"): com.apple.security.virtualization is unrestricted,
+# so no developer account is involved.
+set -euo pipefail
+SRC="$(cd "$(dirname "$0")" && pwd)"
+if [ -n "${MACVM_BUILD_DIR:-}" ]; then
+    OUT="$MACVM_BUILD_DIR"
+else
+    SUPER="$(git -C "$SRC" rev-parse --show-superproject-working-tree 2>/dev/null || true)"
+    if [ -n "$SUPER" ]; then OUT="$SUPER/build/macvm"; else OUT="$SRC/build"; fi
+fi
+CONFIG="${1:-release}"
+
+mkdir -p "$OUT"
+SCRATCH="$OUT/swiftpm"
+swift build --package-path "$SRC" --scratch-path "$SCRATCH" -c "$CONFIG"
+BIN="$(swift build --package-path "$SRC" --scratch-path "$SCRATCH" -c "$CONFIG" --show-bin-path)"
+
+APP="$OUT/MacVM.app"
+/bin/rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$SRC/Info.plist" "$APP/Contents/Info.plist"
+# App icon: icon 2 by default (see share/icon/README.md); MACVM_ICON picks another SVG.
+ICON_SVG="${MACVM_ICON:-$SRC/share/icon/macvm-icon-02-window-in-window.svg}"
+"$SRC/share/icon/make-icns.sh" "$ICON_SVG" "$APP/Contents/Resources/AppIcon.icns"
+cp "$BIN/macvm" "$APP/Contents/MacOS/MacVM"
+# The guest agent is copied into each guest through the read-only
+# macvm-tools share; it ships next to the main binary.
+cp "$BIN/macvm-guest-agent" "$APP/Contents/MacOS/macvm-guest-agent"
+
+codesign --force --sign - "$APP/Contents/MacOS/macvm-guest-agent"
+codesign --force --sign - --entitlements "$SRC/macvm.entitlements" "$APP"
+codesign --verify --strict "$APP"
+
+mkdir -p "$OUT/bin"
+ln -sfn "../MacVM.app/Contents/MacOS/MacVM" "$OUT/bin/macvm"
+
+echo "app: $APP"
+echo "cli: $OUT/bin/macvm help"

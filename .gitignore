@@ -1,0 +1,5 @@
+# Build products go to ./build (or the superproject's build/macvm); see build.sh.
+build/
+.build/
+.swiftpm/
+.DS_Store

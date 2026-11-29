@@ -1,0 +1,120 @@
+import AppKit
+import Foundation
+import Virtualization
+
+/// `macvm run`: boots a guest in this process, in a window (or headless).
+/// The per-VM control socket is up either way, so `macvm exec/status/stop/
+/// snapshot/screenshot/…` work against it.
+final class CLIRunner: NSObject {
+    struct Options {
+        var headless = false
+        var recovery = false
+        var debug = false
+        var restore: String?
+        var extraShares: [SharedFolder] = []
+    }
+
+    private let bundle: VMBundle
+    private let options: Options
+    private var session: VMSession?
+    private var display: GuestDisplayWindow?
+    private var signalSources: [DispatchSourceSignal] = []
+
+    init(bundle: VMBundle, options: Options) {
+        self.bundle = bundle
+        self.options = options
+    }
+
+    func run() -> Never {
+        DispatchQueue.main.async { self.boot() }
+        if options.headless {
+            dispatchMain()
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        app.run()
+        exit(0)
+    }
+
+    private func boot() {
+        let session: VMSession
+        do {
+            session = try VMSession(bundle: bundle, extraShares: options.extraShares,
+                                    restoringSnapshot: options.restore)
+        } catch {
+            log("\(error)")
+            exit(1)
+        }
+        self.session = session
+        session.debugMode = options.debug
+        session.onActivity = { text, isError in log((isError ? "error: " : "") + text) }
+        session.onStateChange = { [weak self] in
+            guard let self, let session = self.session else { return }
+            self.display?.setLocked(session.debugMode, message: "Debug mode: automation is controlling \(self.bundle.name). View only.")
+        }
+        session.disks?.onError = { log("disk: \($0)") }
+        session.onStop = { error in
+            if let error {
+                log("guest stopped with error: \(error)")
+                exit(1)
+            }
+            log("guest stopped")
+            exit(0)
+        }
+
+        for sig in [SIGINT, SIGTERM] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                guard let session = self?.session else { exit(0) }
+                log(session.stop() + " (again to power off)")
+            }
+            source.resume()
+            signalSources.append(source)
+        }
+
+        if !options.headless { makeWindow(session) }
+
+        let started: (Error?) -> Void = { error in
+            if let error {
+                log("start failed: \(error)")
+                exit(1)
+            }
+            self.printHints(session)
+        }
+        if let snap = options.restore {
+            log("resuming live snapshot \"\(snap)\"…")
+            session.resumeLiveSnapshot(snap, completion: started)
+        } else {
+            session.start(recovery: options.recovery, completion: started)
+        }
+    }
+
+    private func printHints(_ session: VMSession) {
+        let name = bundle.name
+        log("\(name) \(options.recovery ? "started in macOS Recovery" : "running")"
+            + (options.headless ? " (headless)" : "") + (options.debug ? " in debug mode" : ""))
+        log("control socket: \(bundle.controlSocketPath)")
+        for share in session.shares {
+            log("share \(share.name) → guest:\(share.guestPath)\(share.readOnly ? " (ro)" : "")")
+        }
+        log("try: macvm exec \(name) -- sw_vers      macvm screenshot \(name)")
+        log("Ctrl-C asks the guest to shut down; twice powers it off")
+    }
+
+    private func makeWindow(_ session: VMSession) {
+        let s = session.settings
+        let window = GuestDisplayWindow(vm: session.vm,
+                                        title: "macvm — \(bundle.name)" + (options.recovery ? " (Recovery)" : ""),
+                                        pixelWidth: s.displayWidth, pixelHeight: s.displayHeight)
+        window.onTakeControl = { [weak self] in self?.session?.debugMode = false }
+        window.shouldClose = { [weak self] in
+            if let session = self?.session { log(session.stop()) }
+            return false
+        }
+        session.displayView = window.view
+        window.setLocked(session.debugMode, message: "Debug mode: automation is controlling \(bundle.name). View only.")
+        window.show(activate: !options.debug)
+        display = window
+    }
+}

@@ -1,0 +1,969 @@
+import AppKit
+import Foundation
+import MacVMWire
+import Virtualization
+
+/// Command-line front end — the same binary as MacVM.app.  Launched with a
+/// command it runs here; launched without one it opens the app.
+///
+/// Library commands go through the running app (so its window shows what
+/// happens); `start` and `install` launch the app if needed.  Commands for a
+/// running guest talk to that VM's own control socket.  With no app running,
+/// offline commands work directly on the VM folder.
+enum CLI {
+    static let usage = """
+    usage: macvm <command> …          (no command: open the MacVM app)
+
+    VMs are folders in $MACVM_HOME or ~/Documents/macvm/<NAME>/ with disk<N>.qcow2.
+
+    VMs
+      list [--json]                          all VMs, state, install progress
+      install NAME [--cpus N] [--memory GB] [--disk GB] [--ipsw FILE] [--force] [--no-wait]
+                                             create NAME and install macOS in the app
+                                             (restore image downloads to ~/Downloads)
+      start NAME [--recovery] [--resume SNAP] [--no-debug]
+                                             boot NAME in the app; its window shows the guest.
+                                             Starts in debug mode: you see everything, but the
+                                             guest and the app's controls are view-only
+      debug-mode NAME on|off                 lock / unlock human control of a running VM
+      stop NAME [--force]                    shut down (--force: power off)
+      stackshot NAME [-o FILE]               kernel stackshot of every guest thread (raw kcdata),
+                                             taken by the agent without spawning: works when unresponsive
+      ioreg NAME CLASS [-o FILE]             IORegistry properties of CLASS services (XML plist),
+                                             read by the agent in-process: works when unresponsive
+      show NAME                              bring NAME's window forward
+      status NAME [--json]                   state, IP, guest agent, display, snapshots
+      ip NAME                                guest IPv4 on the NAT network
+      set NAME [--cpus N] [--memory GB] [--display WxH]     (VM stopped)
+      disk NAME list | add GB                qcow2 disks (add: VM stopped)
+      share NAME list | add N=PATH[:ro] | remove N
+                                             host folders, mounted in the guest at
+                                             "/Volumes/My Shared Files/N" (next boot)
+      run NAME [--headless] [--recovery] [--resume SNAP] [--debug] [--share N=PATH[:ro]]…
+                                             boot NAME in this process instead of the app
+
+    Snapshots (macvm's own: qcow2 internal snapshots + NVRAM + machine state)
+      snapshot NAME list [--json]
+      snapshot NAME save SNAP [--live] [--force]   --live: running guest, memory included
+      snapshot NAME restore SNAP             revert disks (VM stopped)
+      snapshot NAME delete SNAP
+
+    Files (running VM)
+      mount NAME HOSTPATH [--as N] [--ro] [--persist]
+                                             share a host folder now, at
+                                             "/Volumes/My Shared Files/N" (--persist: every boot)
+      unmount NAME N
+      push NAME LOCALFILE GUESTPATH          copy a file into the guest (agent; ≤ 48 MB)
+      pull NAME GUESTPATH LOCALFILE          copy a file out of the guest
+      console NAME [--follow] [--previous]   serial console log (console.log)
+
+    Fast automation (one round trip, executed inside the VM's process)
+      do NAME [--ocr] [--shot FILE.png] [--scale S] -- STEP; STEP; …
+           click X Y [right|double]   click "Label" [N]   (finds the label on screen)
+           key CHORD…   type TEXT   secret password|user   wait SEC   settle [MAX]
+           waittext "Label" [MAX]   move X Y   drag X1 Y1 X2 Y2   scroll DY
+           --ocr prints the resulting screen's text with coordinates
+      ocr NAME                               the screen's text with coordinates
+
+    Guest (running VM)
+      exec NAME [--user U] [--cwd D] [--timeout S] [--env K=V]… [--stdin] -- CMD [ARG…]
+                                             run CMD in the guest (root unless --user);
+                                             prints its output, exits with its status
+      sh NAME [--user U] [--timeout S] 'SCRIPT'
+      screenshot NAME [-o FILE.png]          guest display as PNG (prints WxH and path)
+      key NAME CHORD…                        e.g. return, cmd+space, shift+tab, f5
+      type NAME 'TEXT'                       US layout, ASCII
+      type NAME --account-user | --account-password
+                                             type the guest account's name / password
+                                             (from vm.yaml; never printed)
+      account NAME generate [--user U] [--full-name F] | show
+                                             test admin account for the guest, kept in vm.yaml
+      click NAME X Y [--right] [--double]    X Y in screenshot pixels
+      move NAME X Y
+      drag NAME X1 Y1 X2 Y2
+      scroll NAME DY [--dx DX] [--at X,Y]    pixels; positive DY scrolls content down
+
+    Guest agent (once, in the guest): sudo "/Volumes/My Shared Files/macvm-tools/install-agent.sh"
+    """
+
+    static func main(_ args: [String]) -> Never {
+        var parser = ArgParser(args)
+        do {
+            guard let command = parser.next() else { print(usage); exit(0) }
+            switch command {
+            case "help", "-h", "--help": print(usage); exit(0)
+            case "list", "ls": try list(&parser)
+            case "install", "create": try install(&parser)
+            case "start": try start(&parser)
+            case "stop": try stop(&parser)
+            case "stackshot": try stackshot(&parser)
+            case "ioreg": try ioreg(&parser)
+            case "debug-mode": try debugMode(&parser)
+            case "show": try show(&parser)
+            case "status": try status(&parser)
+            case "ip": try ip(&parser)
+            case "set": try set(&parser)
+            case "disk": try disk(&parser)
+            case "share": try share(&parser)
+            case "run": try run(&parser)
+            case "snapshot", "snap": try snapshot(&parser)
+            case "exec": try exec(&parser)
+            case "sh": try sh(&parser)
+            case "screenshot", "shot": try screenshot(&parser)
+            case "account": try account(&parser)
+            case "do": try runScript(&parser)
+            case "ocr": try ocr(&parser)
+            case "mount": try mount(&parser)
+            case "unmount": try unmount(&parser)
+            case "push": try push(&parser)
+            case "pull": try pull(&parser)
+            case "console": try console(&parser)
+            case "key", "type", "click", "move", "drag", "scroll": try input(command, &parser)
+            case "debug": try DebugCommands.run(&parser)
+            default: throw MacVMError("unknown command \"\(command)\" (try `macvm help`)")
+            }
+        } catch {
+            log("\(error)")
+            exit(1)
+        }
+        exit(0)
+    }
+
+    // MARK: App routing
+
+    /// Sends a request to the app and fails on an error reply.
+    @discardableResult
+    static func app(_ request: AppRequest) throws -> AppReply {
+        let reply = try AppClient.request(request)
+        guard reply.ok else { throw MacVMError(reply.message ?? "\(request.cmd.rawValue) failed") }
+        return reply
+    }
+
+    /// Launches MacVM.app (this binary's bundle) if its control socket is
+    /// not up, and waits for it.
+    static func ensureApp() throws {
+        if AppClient.isAppRunning { return }
+        let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let appURL = exe.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        guard appURL.pathExtension == "app" else {
+            throw MacVMError("cannot find MacVM.app next to \(exe.path); build it with build.sh")
+        }
+        log("launching \(appURL.lastPathComponent)…")
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        if let home = ProcessInfo.processInfo.environment["MACVM_HOME"] {
+            config.environment = ["MACVM_HOME": home]
+        }
+        let launched = DispatchSemaphore(value: 0)
+        let errorBox = ErrorBox()
+        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, error in
+            errorBox.error = error
+            launched.signal()
+        }
+        launched.wait()
+        if let error = errorBox.error { throw MacVMError("cannot launch MacVM: \(error.localizedDescription)") }
+        for _ in 0..<100 {
+            if AppClient.isAppRunning { return }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        throw MacVMError("MacVM started but its control socket (\(Library.appSocketPath)) did not appear — "
+                         + "is another MacVM using a different library?")
+    }
+
+    // MARK: VMs
+
+    private static func list(_ p: inout ArgParser) throws {
+        let json = p.flag("--json")
+        try p.finish()
+        let vms: [VMSummary]
+        if AppClient.isAppRunning {
+            vms = try app(AppRequest(cmd: .list)).vms ?? []
+        } else {
+            vms = Library.all().map { b in
+                let s = try? b.loadSettings()
+                let holder = BundleLock.holder(b)
+                return VMSummary(name: b.name, path: b.url.path, installed: b.isInstalled,
+                                 state: holder.map { "in use by \($0.purpose) (pid \($0.pid))" } ?? (b.isInstalled ? "stopped" : "not installed"),
+                                 runningInApp: false, owner: holder.map { "\($0.purpose) pid \($0.pid)" },
+                                 install: nil, ip: nil, lastError: nil,
+                                 snapshots: SnapshotStore(bundle: b).list().map(\.name),
+                                 cpus: s?.cpuCount, memoryBytes: s?.memoryBytes, disks: s?.diskSizes ?? [])
+            }
+        }
+        if json { return printJSON(vms) }
+        if vms.isEmpty { return print("no VMs in \(Library.root.path) — `macvm install NAME`") }
+        for v in vms {
+            let hw = v.cpus.map { "\($0) CPU, \(formatBytes(v.memoryBytes ?? 0)) RAM" } ?? ""
+            let disks = v.disks.isEmpty ? "" : v.disks.map { formatBytes($0) }.joined(separator: "+") + " disk"
+            print("\(v.name)\t\(v.state)\t\(hw)\t\(disks)\t\(v.snapshots.count) snapshot(s)")
+        }
+    }
+
+    private static func install(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        var spec = InstallSpec()
+        spec.ipsw = try p.value("--ipsw").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).path }
+        spec.cpus = try p.int("--cpus")
+        spec.memoryGB = try p.int("--memory")
+        spec.diskGB = try p.int("--disk")
+        spec.force = p.flag("--force")
+        let noWait = p.flag("--no-wait")
+        let noApp = p.flag("--no-app")
+        try p.finish()
+        try Library.validate(name: name)
+
+        if noApp { return try installHere(name: name, spec: spec) }
+
+        try ensureApp()
+        let reply = try app(AppRequest(cmd: .create, name: name, install: spec))
+        print(reply.message ?? "install started")
+        if noWait { return }
+        var last = ""
+        while true {
+            Thread.sleep(forTimeInterval: 1)
+            guard let vm = try app(AppRequest(cmd: .list)).vms?.first(where: { $0.name == name }),
+                  let progress = vm.install else { continue }
+            let line = "\(progress.phase)" + (progress.fraction.map { " \(Int($0 * 100))%" } ?? "")
+                + (progress.detail.map { " — \($0)" } ?? "")
+            if line != last {
+                last = line
+                FileHandle.standardError.write("\rmacvm: \(line)\u{1B}[K".data(using: .utf8)!)
+            }
+            if progress.done {
+                FileHandle.standardError.write("\n".data(using: .utf8)!)
+                if let error = progress.error { throw MacVMError("install failed: \(error)") }
+                print("installed \(name); next: `macvm start \(name)` (Setup Assistant runs on first boot)")
+                return
+            }
+        }
+    }
+
+    /// Install in this process (no app).
+    private static func installHere(name: String, spec: InstallSpec) throws {
+        var options = InstallOptions()
+        if let v = spec.cpus { options.cpus = v }
+        if let v = spec.memoryGB { options.memoryGB = UInt64(v) }
+        if let v = spec.diskGB { options.diskGB = UInt64(v) }
+        options.ipsw = spec.ipsw.map { URL(fileURLWithPath: $0) }
+        options.force = spec.force ?? false
+        try FileManager.default.createDirectory(at: Library.root, withIntermediateDirectories: true)
+        let task = InstallTask(bundle: Library.bundle(name), options: options)
+        var lastLine = ""
+        task.onUpdate = { phase in
+            var line: String
+            switch phase {
+            case .preparing(let what): line = what
+            case .downloading(let f, let detail): line = "download \(f.map { "\(Int($0 * 100))%" } ?? "") \(detail)"
+            case .installing(let f): line = "install \(Int(f * 100))%"
+            case .finished:
+                FileHandle.standardError.write("\n".data(using: .utf8)!)
+                print("installed \(name) at \(task.bundle.url.path)")
+                exit(0)
+            case .failed(let message):
+                FileHandle.standardError.write("\n".data(using: .utf8)!)
+                log("install failed: \(message)")
+                exit(1)
+            }
+            if line != lastLine {
+                lastLine = line
+                FileHandle.standardError.write("\rmacvm: \(line)\u{1B}[K".data(using: .utf8)!)
+            }
+        }
+        DispatchQueue.main.async { task.start() }
+        dispatchMain()
+    }
+
+    private static func start(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        let recovery = p.flag("--recovery")
+        let resume = try p.value("--resume")
+        let debug = !p.flag("--no-debug")
+        try p.finish()
+        try ensureApp()
+        print(try app(AppRequest(cmd: .start, name: name, snapshot: resume, recovery: recovery, debug: debug)).message ?? "started")
+    }
+
+    private static func debugMode(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let state = try p.required("on|off")
+        try p.finish()
+        guard state == "on" || state == "off" else { throw MacVMError("debug-mode expects on or off") }
+        let reply = try ControlClient.request(bundle, ControlRequest(cmd: .debug, enabled: state == "on"))
+        guard reply.ok else { throw MacVMError(reply.message ?? "debug-mode failed") }
+        print(reply.message ?? "ok")
+    }
+
+    private static func stop(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let force = p.flag("--force")
+        try p.finish()
+        let reply = try ControlClient.request(bundle, ControlRequest(cmd: .stop, force: force))
+        guard reply.ok else { throw MacVMError(reply.message ?? "stop failed") }
+        print(reply.message ?? "ok")
+    }
+
+    /// Kernel stackshot of the guest (every thread's kernel + user stack and
+    /// wait info) taken by the agent without spawning anything — works while
+    /// the guest is unresponsive.  Writes raw kcdata.
+    private static func stackshot(_ p: inout ArgParser) throws {
+        let out = try p.value("-o") ?? "stackshot.kcdata"
+        let bundle = Library.bundle(try p.required("NAME"))
+        try p.finish()
+        let reply = try ControlClient.request(bundle, ControlRequest(cmd: .stackshot))
+        guard reply.ok, let data = reply.data else { throw MacVMError(reply.message ?? "stackshot failed") }
+        try data.write(to: URL(fileURLWithPath: out))
+        print("stackshot \(data.count) bytes → \(out)")
+    }
+
+    /// IORegistry properties of every guest service of CLASS, read by the
+    /// agent in-process (works while the guest is unresponsive).  XML plist.
+    private static func ioreg(_ p: inout ArgParser) throws {
+        let out = try p.value("-o")
+        let bundle = Library.bundle(try p.required("NAME"))
+        let className = try p.required("CLASS")
+        try p.finish()
+        let reply = try ControlClient.request(bundle, ControlRequest(cmd: .ioreg, name: className))
+        guard reply.ok, let data = reply.data else { throw MacVMError(reply.message ?? "ioreg failed") }
+        if let out {
+            try data.write(to: URL(fileURLWithPath: out))
+            print("ioreg \(className): \(data.count) bytes → \(out)")
+        } else {
+            FileHandle.standardOutput.write(data)
+        }
+    }
+
+    private static func show(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        try p.finish()
+        try ensureApp()
+        print(try app(AppRequest(cmd: .show, name: name)).message ?? "ok")
+    }
+
+    private static func status(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let json = p.flag("--json")
+        try p.finish()
+        let settings = try bundle.loadSettings()
+        let snapshots = SnapshotStore(bundle: bundle).list()
+        var running: ControlStatus?
+        var owner: String?
+        if let holder = BundleLock.holder(bundle) {
+            owner = "\(holder.purpose) pid \(holder.pid)"
+            if holder.purpose == "run" {
+                running = try ControlClient.request(bundle, ControlRequest(cmd: .status)).status
+            }
+        }
+        if json {
+            struct Out: Codable {
+                var name: String; var installed: Bool; var owner: String?
+                var running: ControlStatus?; var settings: VMSettings; var snapshots: [SnapshotMeta]
+            }
+            return printJSON(Out(name: bundle.name, installed: bundle.isInstalled, owner: owner,
+                                 running: running, settings: settings, snapshots: snapshots))
+        }
+        print("name:      \(bundle.name)  (\(bundle.url.path))")
+        print("hardware:  \(settings.cpuCount) CPUs, \(formatBytes(settings.memoryBytes)) RAM, display "
+              + "\(settings.displayWidth)x\(settings.displayHeight)")
+        print("disks:     " + settings.diskSizes.enumerated().map { "disk\($0.offset).qcow2 \(formatBytes($0.element))" }
+              .joined(separator: ", ") + " (\(formatBytes(bundle.diskAllocatedBytes ?? 0)) used)")
+        if let r = running {
+            print("state:     \(r.state) for \(r.uptimeSeconds)s (pid \(r.pid))")
+            print("ip:        \(r.ip ?? "not leased yet")")
+            print("agent:     \(r.agent ?? "unreachable — \(r.agentError ?? "?")")")
+            print("display:   \(r.display ?? "none (headless)")\(r.debugMode ? " — debug mode (view only)" : "")")
+            print("live snap: \(r.liveSnapshots ? "available" : "unavailable (\(r.liveSnapshotProblem ?? ""))")")
+            for s in r.shares { print("share:     \(s.name) → \(s.path)\(s.readOnly ? " (ro)" : "")") }
+        } else {
+            print("state:     \(owner ?? (bundle.isInstalled ? "stopped" : "not installed"))")
+        }
+        print("snapshots: \(snapshots.isEmpty ? "none" : snapshots.map { $0.name + ($0.live ? "*" : "") }.joined(separator: ", "))"
+              + (snapshots.contains { $0.live } ? "   (* = live)" : ""))
+    }
+
+    private static func ip(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        try p.finish()
+        let settings = try bundle.loadSettings()
+        guard let ip = GuestIP.lookup(macAddress: settings.macAddress) else {
+            throw MacVMError("no DHCP lease for \(settings.macAddress) yet (is the guest booted?)")
+        }
+        print(ip)
+    }
+
+    private static func set(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        var change = VMOps.HardwareChange()
+        change.cpus = try p.int("--cpus")
+        change.memoryGB = try p.int("--memory")
+        if let d = try p.value("--display") {
+            let parts = d.lowercased().split(separator: "x").compactMap { Int($0) }
+            guard parts.count == 2 else { throw MacVMError("--display expects WIDTHxHEIGHT, e.g. 1920x1200") }
+            change.displayWidth = parts[0]
+            change.displayHeight = parts[1]
+        }
+        try p.finish()
+        if AppClient.isAppRunning {
+            print(try app(AppRequest(cmd: .set, name: name, hardware: change)).message ?? "ok")
+        } else {
+            let s = try VMOps.setHardware(Library.bundle(name), change)
+            print("\(s.cpuCount) CPUs, \(formatBytes(s.memoryBytes)) RAM, display \(s.displayWidth)x\(s.displayHeight)")
+        }
+    }
+
+    private static func disk(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        let action = p.next() ?? "list"
+        switch action {
+        case "list", "ls":
+            try p.finish()
+            let bundle = Library.bundle(name)
+            let settings = try bundle.loadSettings()
+            for (i, size) in settings.diskSizes.enumerated() {
+                let url = bundle.diskURL(i)
+                let used = (try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
+                print("disk\(i).qcow2\t\(formatBytes(size))\t\(formatBytes(UInt64(used))) used\(i == 0 ? "\tboot" : "")")
+            }
+        case "add":
+            guard let gb = Int(try p.required("GB")), gb > 0 else { throw MacVMError("disk add expects a size in GB") }
+            try p.finish()
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .addDisk, name: name, diskGB: gb)).message ?? "ok")
+            } else {
+                print("added disk\(try VMOps.addDisk(Library.bundle(name), gigabytes: gb)).qcow2")
+            }
+        default:
+            throw MacVMError("disk actions: list, add GB")
+        }
+    }
+
+    private static func share(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        let action = p.next() ?? "list"
+        switch action {
+        case "list", "ls":
+            try p.finish()
+            let shares = try Library.bundle(name).loadSettings().shares ?? []
+            if shares.isEmpty { print("no shares (plus the built-in read-only \(SharedFolder.toolsShareName))") }
+            for s in shares { print("\(s.name)\t\(s.path)\(s.readOnly ? "\t(ro)" : "")") }
+        case "add":
+            let spec = try p.required("N=PATH[:ro]")
+            try p.finish()
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .shareAdd, name: name, share: spec)).message ?? "ok")
+            } else {
+                let s = try VMOps.addShare(Library.bundle(name), spec: spec)
+                print("share \(s.name) → \(s.url.path); takes effect at the next boot")
+            }
+        case "remove", "rm":
+            let shareName = try p.required("N")
+            try p.finish()
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .shareRemove, name: name, share: shareName)).message ?? "ok")
+            } else {
+                try VMOps.removeShare(Library.bundle(name), name: shareName)
+                print("removed \(shareName)")
+            }
+        default:
+            throw MacVMError("share actions: list, add, remove")
+        }
+    }
+
+    private static func run(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        var options = CLIRunner.Options()
+        options.headless = p.flag("--headless")
+        options.recovery = p.flag("--recovery")
+        options.debug = p.flag("--debug")
+        options.restore = try p.value("--resume") ?? p.value("--restore")
+        for spec in try p.values("--share") { options.extraShares.append(try SharedFolder.parse(spec)) }
+        try p.finish()
+        if options.restore != nil && options.recovery {
+            throw MacVMError("--resume and --recovery cannot be combined")
+        }
+        CLIRunner(bundle: Library.bundle(name), options: options).run()
+    }
+
+    // MARK: Snapshots
+
+    private static func snapshot(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        let bundle = Library.bundle(name)
+        let action = p.next() ?? "list"
+        switch action {
+        case "list", "ls":
+            let json = p.flag("--json")
+            try p.finish()
+            let all = SnapshotStore(bundle: bundle).list()
+            if json { return printJSON(all) }
+            if all.isEmpty { return print("no snapshots") }
+            let df = DateFormatter()
+            df.dateStyle = .short
+            df.timeStyle = .medium
+            for s in all { print("\(s.name)\t\(df.string(from: s.created))\t\(s.live ? "live" : "disk")") }
+
+        case "save":
+            let snap = try p.required("SNAP")
+            let live = p.flag("--live")
+            let force = p.flag("--force")
+            try p.finish()
+            if live {
+                // The process running the guest does it (app or `macvm run`).
+                let reply = try ControlClient.request(bundle, ControlRequest(cmd: .snapshot, name: snap, force: force))
+                guard reply.ok else { throw MacVMError(reply.message ?? "snapshot failed") }
+                print(reply.message ?? "saved")
+            } else if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .snapshotSave, name: name, snapshot: snap, live: false, force: force)).message ?? "saved")
+            } else {
+                try VMOps.saveSnapshot(bundle, name: snap, force: force)
+                print("disk snapshot \"\(snap)\" saved")
+            }
+
+        case "restore":
+            let snap = try p.required("SNAP")
+            try p.finish()
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .snapshotRestore, name: name, snapshot: snap)).message ?? "restored")
+            } else {
+                let meta = try VMOps.restoreSnapshot(bundle, name: snap)
+                print("restored \"\(snap)\"" + (meta.live ? "; `macvm start \(name) --resume \(snap)` continues its memory state" : ""))
+            }
+
+        case "delete", "rm":
+            let snap = try p.required("SNAP")
+            try p.finish()
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .snapshotDelete, name: name, snapshot: snap)).message ?? "deleted")
+            } else {
+                try VMOps.deleteSnapshot(bundle, name: snap)
+                print("deleted \"\(snap)\"")
+            }
+
+        default:
+            throw MacVMError("snapshot actions: list, save, restore, delete")
+        }
+    }
+
+    // MARK: Guest
+
+    private static func exec(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        var request = ExecRequest(argv: [])
+        request.user = try p.value("--user")
+        request.cwd = try p.value("--cwd")
+        request.timeout = try p.double("--timeout")
+        var env: [String: String] = [:]
+        for kv in try p.values("--env") {
+            guard let eq = kv.firstIndex(of: "=") else { throw MacVMError("--env expects K=V") }
+            env[String(kv[..<eq])] = String(kv[kv.index(after: eq)...])
+        }
+        request.env = env.isEmpty ? nil : env
+        if p.flag("--stdin") { request.stdin = FileHandle.standardInput.readDataToEndOfFile() }
+        request.argv = p.rest()
+        guard !request.argv.isEmpty else { throw MacVMError("usage: macvm exec NAME [opts] -- CMD [ARG…]") }
+        exit(runInGuest(bundle, request))
+    }
+
+    private static func sh(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let user = try p.value("--user")
+        let timeout = try p.double("--timeout")
+        let script = p.rest().joined(separator: " ")
+        guard !script.isEmpty else { throw MacVMError("usage: macvm sh NAME 'SCRIPT'") }
+        exit(runInGuest(bundle, ExecRequest(argv: ["/bin/bash", "-c", script], user: user, timeout: timeout)))
+    }
+
+    private static func mount(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let hostPath = try p.required("HOSTPATH")
+        let asName = try p.value("--as")
+        let ro = p.flag("--ro")
+        let persist = p.flag("--persist")
+        try p.finish()
+        let url = URL(fileURLWithPath: (hostPath as NSString).expandingTildeInPath).standardizedFileURL
+        let spec = "\(asName ?? url.lastPathComponent)=\(url.path)\(ro ? ":ro" : "")"
+        let reply = try ControlClient.request(bundle, ControlRequest(cmd: .mount, name: spec))
+        guard reply.ok else { throw MacVMError(reply.message ?? "mount failed") }
+        print(reply.message ?? "mounted")
+        if persist { _ = try VMOps.addShare(bundle, spec: spec); print("also added to vm.yaml (every boot)") }
+    }
+
+    private static func unmount(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let share = try p.required("N")
+        try p.finish()
+        let reply = try ControlClient.request(bundle, ControlRequest(cmd: .unmount, name: share))
+        guard reply.ok else { throw MacVMError(reply.message ?? "unmount failed") }
+        print(reply.message ?? "unmounted")
+    }
+
+    private static func push(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let local = try p.required("LOCALFILE")
+        let guest = try p.required("GUESTPATH")
+        try p.finish()
+        let data = try Data(contentsOf: URL(fileURLWithPath: (local as NSString).expandingTildeInPath))
+        guard data.count <= 48 << 20 else {
+            throw MacVMError("\(formatBytes(UInt64(data.count))) is too large for push; use `macvm mount` instead")
+        }
+        let script = "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\""
+        let code = runInGuest(bundle, ExecRequest(argv: ["/bin/sh", "-c", script, "sh", guest], stdin: data))
+        guard code == 0 else { exit(code) }
+        print("pushed \(formatBytes(UInt64(data.count))) to \(guest)")
+    }
+
+    private static func pull(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let guest = try p.required("GUESTPATH")
+        let local = try p.required("LOCALFILE")
+        try p.finish()
+        let url = URL(fileURLWithPath: (local as NSString).expandingTildeInPath)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil),
+              let out = try? FileHandle(forWritingTo: url) else { throw MacVMError("cannot write \(url.path)") }
+        let code = runInGuest(bundle, ExecRequest(argv: ["/bin/cat", guest]), stdout: out)
+        try? out.close()
+        guard code == 0 else { try? FileManager.default.removeItem(at: url); exit(code) }
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+        print("pulled \(formatBytes(UInt64(size))) to \(url.path)")
+    }
+
+    private static func console(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let follow = p.flag("--follow")
+        let previous = p.flag("--previous")
+        try p.finish()
+        let url = bundle.url.appendingPathComponent(previous ? "console.log.1" : "console.log")
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            throw MacVMError("no \(url.lastPathComponent) yet for \(bundle.name)")
+        }
+        FileHandle.standardOutput.write(handle.readDataToEndOfFile())
+        guard follow else { return }
+        while true {
+            Thread.sleep(forTimeInterval: 0.5)
+            let more = handle.readDataToEndOfFile()
+            if !more.isEmpty { FileHandle.standardOutput.write(more) }
+        }
+    }
+
+    /// Streams a guest command's output; returns its exit status
+    /// (125 when the command could not be run at all).
+    static func runInGuest(_ bundle: VMBundle, _ request: ExecRequest,
+                           stdout: FileHandle = .standardOutput) -> Int32 {
+        do {
+            let channel = try ControlClient.connect(bundle)
+            try channel.send(ControlRequest(cmd: .exec, exec: request))
+            while let frame = try channel.receive(Frame.self) {
+                switch frame.kind {
+                case .stdout: stdout.write(frame.data ?? Data())
+                case .stderr: FileHandle.standardError.write(frame.data ?? Data())
+                case .exit: return frame.code ?? 0
+                case .error:
+                    log(frame.message ?? "guest command failed")
+                    return 125
+                case .hello: continue
+                }
+            }
+            log("connection closed before the command finished")
+            return 125
+        } catch {
+            log("\(error)")
+            return 125
+        }
+    }
+
+    private static func screenshot(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let out = try p.value("-o") ?? p.value("--out")
+        try p.finish()
+        let reply = try ControlClient.request(bundle, ControlRequest(cmd: .screenshot))
+        guard reply.ok, let png = reply.data else { throw MacVMError(reply.message ?? "screenshot failed") }
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
+        let path = out ?? "\(bundle.name)-\(stamp).png"
+        try png.write(to: URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
+        print("\(reply.message ?? "") \(path)")
+    }
+
+    private static func input(_ kind: String, _ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        var action: InputAction
+        func num(_ what: String) throws -> Double {
+            guard let v = Double(try p.required(what)) else { throw MacVMError("\(what) must be a number") }
+            return v
+        }
+        switch kind {
+        case "key":
+            let chords = p.rest().joined(separator: " ")
+            guard !chords.isEmpty else { throw MacVMError("usage: macvm key NAME CHORD…") }
+            action = InputAction(kind: .key, keys: chords)
+        case "type":
+            if p.flag("--account-password") || p.flag("--account-user") {
+                let wantsPassword = !args0Contains("--account-user")
+                try p.finish()
+                guard let account = try bundle.loadSettings().guestAccount else {
+                    throw MacVMError("\(bundle.name) has no guest account; `macvm account \(bundle.name) generate`")
+                }
+                action = InputAction(kind: .type, text: wantsPassword ? account.password : account.user)
+                let reply = try ControlClient.request(bundle, ControlRequest(cmd: .input, input: action))
+                guard reply.ok else { throw MacVMError(reply.message ?? "type failed") }
+                print("typed the account \(wantsPassword ? "password" : "name")")
+                return
+            }
+            let text = p.rest().joined(separator: " ")
+            guard !text.isEmpty else { throw MacVMError("usage: macvm type NAME 'TEXT'") }
+            action = InputAction(kind: .type, text: text)
+        case "click":
+            let right = p.flag("--right")
+            let double = p.flag("--double")
+            action = InputAction(kind: .click, x: try num("X"), y: try num("Y"),
+                                 button: right ? "right" : "left", count: double ? 2 : 1)
+            try p.finish()
+        case "move":
+            action = InputAction(kind: .move, x: try num("X"), y: try num("Y"))
+            try p.finish()
+        case "drag":
+            action = InputAction(kind: .drag, x: try num("X1"), y: try num("Y1"), x2: try num("X2"), y2: try num("Y2"))
+            try p.finish()
+        default:                                    // scroll
+            let at = try p.value("--at")
+            let dx = try p.value("--dx").flatMap(Double.init)
+            action = InputAction(kind: .scroll, dx: dx, dy: try num("DY"))
+            if let at {
+                let xy = at.split(separator: ",").compactMap { Double($0) }
+                guard xy.count == 2 else { throw MacVMError("--at expects X,Y") }
+                action.x = xy[0]
+                action.y = xy[1]
+            }
+            try p.finish()
+        }
+        let reply = try ControlClient.request(bundle, ControlRequest(cmd: .input, input: action))
+        guard reply.ok else { throw MacVMError(reply.message ?? "\(kind) failed") }
+        print(reply.message ?? "ok")
+    }
+
+    // MARK: Fast automation
+
+    private static func runScript(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let wantOCR = p.flag("--ocr")
+        let shotPath = try p.value("--shot")
+        let scale = try p.double("--scale")
+        let text = p.rest().joined(separator: " ")
+        let steps = try parseScript(text)
+        var request = ControlRequest(cmd: .run)
+        request.script = steps
+        request.ocr = wantOCR
+        request.shot = shotPath != nil
+        request.scale = scale
+        let reply = try ControlClient.request(bundle, request)
+        for line in reply.log ?? [] { print(line) }
+        guard reply.ok else { throw MacVMError(reply.message ?? "script failed") }
+        if let shotPath, let png = reply.data {
+            try png.write(to: URL(fileURLWithPath: (shotPath as NSString).expandingTildeInPath))
+            print("screenshot \(reply.message ?? "") → \(shotPath)")
+        }
+        if let lines = reply.lines { printOCR(lines) }
+    }
+
+    private static func ocr(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        try p.finish()
+        var request = ControlRequest(cmd: .run)
+        request.script = []
+        request.ocr = true
+        let reply = try ControlClient.request(bundle, request)
+        guard reply.ok else { throw MacVMError(reply.message ?? "ocr failed") }
+        printOCR(reply.lines ?? [])
+    }
+
+    private static func printOCR(_ lines: [OCRLine]) {
+        print("screen text:")
+        for l in lines { print("  [\(l.x),\(l.y)] \(l.text)") }
+    }
+
+    /// Splits "click 1 2; type hello world; click \"Continue\"" into steps.
+    static func parseScript(_ text: String) throws -> [ScriptStep] {
+        var steps: [ScriptStep] = []
+        for raw in splitOutsideQuotes(text, separator: ";") {
+            let tokens = shellTokens(raw)
+            guard let op = tokens.first?.lowercased() else { continue }
+            let args = Array(tokens.dropFirst())
+            func num(_ i: Int) throws -> Double {
+                guard i < args.count, let v = Double(args[i]) else { throw MacVMError("\(op): expected a number in \"\(raw)\"") }
+                return v
+            }
+            switch op {
+            case "click":
+                if let first = args.first, Double(first) == nil {
+                    steps.append(ScriptStep(op: .clickText, text: first, index: args.count > 1 ? Int(args[1]) : nil))
+                } else {
+                    let right = args.contains("right"), double = args.contains("double")
+                    steps.append(ScriptStep(op: .input, input: InputAction(kind: .click, x: try num(0), y: try num(1),
+                                                                         button: right ? "right" : "left", count: double ? 2 : 1)))
+                }
+            case "key": steps.append(ScriptStep(op: .input, input: InputAction(kind: .key, keys: args.joined(separator: " "))))
+            case "type":
+                let body = raw.trimmingCharacters(in: .whitespaces).dropFirst(4).trimmingCharacters(in: .whitespaces)
+                let unquoted = (body.count >= 2 && (body.first == "\"" || body.first == "'") && body.last == body.first)
+                    ? String(body.dropFirst().dropLast()) : String(body)
+                steps.append(ScriptStep(op: .input, input: InputAction(kind: .type, text: unquoted)))
+            case "secret": steps.append(ScriptStep(op: .typeSecret, text: args.first ?? "password"))
+            case "wait": steps.append(ScriptStep(op: .wait, seconds: try num(0)))
+            case "settle": steps.append(ScriptStep(op: .settle, seconds: args.isEmpty ? nil : try num(0)))
+            case "waittext":
+                guard let t = args.first else { throw MacVMError("waittext needs a label") }
+                steps.append(ScriptStep(op: .waitText, text: t, seconds: args.count > 1 ? try num(1) : nil))
+            case "move": steps.append(ScriptStep(op: .input, input: InputAction(kind: .move, x: try num(0), y: try num(1))))
+            case "drag": steps.append(ScriptStep(op: .input, input: InputAction(kind: .drag, x: try num(0), y: try num(1), x2: try num(2), y2: try num(3))))
+            case "scroll": steps.append(ScriptStep(op: .input, input: InputAction(kind: .scroll, dy: try num(0))))
+            default: throw MacVMError("unknown step \"\(op)\"")
+            }
+        }
+        return steps
+    }
+
+    private static func splitOutsideQuotes(_ s: String, separator: Character) -> [String] {
+        var parts: [String] = []
+        var current = ""
+        var quote: Character?
+        for c in s {
+            if let q = quote { if c == q { quote = nil }; current.append(c); continue }
+            if c == "\"" || c == "'" { quote = c; current.append(c); continue }
+            if c == separator { parts.append(current); current = ""; continue }
+            current.append(c)
+        }
+        parts.append(current)
+        return parts.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    private static func shellTokens(_ s: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var quote: Character?
+        var inToken = false
+        for c in s {
+            if let q = quote {
+                if c == q { quote = nil } else { current.append(c) }
+                continue
+            }
+            if c == "\"" || c == "'" { quote = c; inToken = true; continue }
+            if c == " " || c == "\t" {
+                if inToken { tokens.append(current); current = ""; inToken = false }
+                continue
+            }
+            current.append(c)
+            inToken = true
+        }
+        if inToken { tokens.append(current) }
+        return tokens
+    }
+
+    private static func account(_ p: inout ArgParser) throws {
+        let bundle = Library.bundle(try p.required("NAME"))
+        let action = p.next() ?? "show"
+        switch action {
+        case "generate":
+            let user = try p.value("--user") ?? "macvm"
+            let fullName = try p.value("--full-name") ?? "MacVM"
+            try p.finish()
+            let s = try bundle.update { s in
+                if s.guestAccount == nil {
+                    s.guestAccount = GuestAccount(fullName: fullName, user: user, password: GuestAccount.generatePassword())
+                }
+            }
+            print("guest account: \(s.guestAccount!.fullName) (\(s.guestAccount!.user)); password stored in \(bundle.settingsURL.path)")
+        case "show":
+            try p.finish()
+            guard let a = try bundle.loadSettings().guestAccount else { return print("no guest account") }
+            print("guest account: \(a.fullName) (\(a.user)); password stored in \(bundle.settingsURL.path)")
+        default:
+            throw MacVMError("account actions: generate, show")
+        }
+    }
+
+    static func printJSON<T: Encodable>(_ value: T) {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        if let data = try? enc.encode(value), let text = String(data: data, encoding: .utf8) {
+            print(text)
+        }
+    }
+}
+
+private final class ErrorBox: @unchecked Sendable {
+    var error: Error?
+}
+
+/// Minimal argument parser: options may appear anywhere before "--".
+struct ArgParser {
+    private var args: [String]
+    private var trailing: [String] = []
+
+    init(_ args: [String]) {
+        if let dash = args.firstIndex(of: "--") {
+            self.args = Array(args[..<dash])
+            self.trailing = Array(args[args.index(after: dash)...])
+        } else {
+            self.args = args
+        }
+    }
+
+    /// Next positional argument (anything not starting with "-", or a
+    /// negative number).
+    mutating func next() -> String? {
+        guard let i = args.firstIndex(where: { !$0.hasPrefix("-") || Double($0) != nil }) else { return nil }
+        return args.remove(at: i)
+    }
+
+    mutating func required(_ what: String) throws -> String {
+        guard let v = next() else { throw MacVMError("missing \(what)") }
+        return v
+    }
+
+    mutating func flag(_ name: String) -> Bool {
+        guard let i = args.firstIndex(of: name) else { return false }
+        args.remove(at: i)
+        return true
+    }
+
+    mutating func value(_ name: String) throws -> String? {
+        guard let i = args.firstIndex(of: name) else { return nil }
+        guard i + 1 < args.count else { throw MacVMError("\(name) needs a value") }
+        let v = args[i + 1]
+        args.removeSubrange(i...(i + 1))
+        return v
+    }
+
+    mutating func values(_ name: String) throws -> [String] {
+        var out: [String] = []
+        while let v = try value(name) { out.append(v) }
+        return out
+    }
+
+    mutating func int(_ name: String) throws -> Int? {
+        guard let v = try value(name) else { return nil }
+        guard let n = Int(v), n > 0 else { throw MacVMError("\(name) expects a positive number") }
+        return n
+    }
+
+    mutating func double(_ name: String) throws -> Double? {
+        guard let v = try value(name) else { return nil }
+        guard let n = Double(v), n > 0 else { throw MacVMError("\(name) expects a positive number") }
+        return n
+    }
+
+    /// Everything after "--", or every remaining argument if there was none.
+    mutating func rest() -> [String] {
+        defer { args = []; trailing = [] }
+        return trailing.isEmpty ? args : args + trailing
+    }
+
+    func finish() throws {
+        if let extra = args.first { throw MacVMError("unexpected argument \"\(extra)\"") }
+        if !trailing.isEmpty { throw MacVMError("unexpected arguments after --") }
+    }
+}
+
+/// Raw CLI arguments contain `flag` (used where the parser already consumed it).
+private func args0Contains(_ flag: String) -> Bool {
+    CommandLine.arguments.contains(flag)
+}

@@ -1,0 +1,127 @@
+import AppKit
+import Foundation
+import MacVMWire
+
+/// Serves the app control socket (see AppProtocol.swift).  Requests run on
+/// the main queue against the same LibraryModel/VMController objects the UI
+/// uses, so every automated action shows up in the window immediately.
+final class AppServer {
+    private let library: LibraryModel
+    private var server: UnixServer?
+
+    init(library: LibraryModel) {
+        self.library = library
+    }
+
+    func start() {
+        let path = Library.appSocketPath
+        if AppClient.isAppRunning {
+            log("another MacVM instance already serves \(path); automation goes there")
+            return
+        }
+        try? FileManager.default.createDirectory(at: Library.root, withIntermediateDirectories: true)
+        let server = UnixServer(path: path) { [weak self] fd in self?.serve(fd) }
+        do {
+            try server.start()
+            self.server = server
+        } catch {
+            log("app control socket: \(error)")
+        }
+    }
+
+    func stop() {
+        server?.stop()
+        server = nil
+    }
+
+    private func serve(_ fd: Int32) {
+        let client = LineChannel(fd: fd)
+        guard let request = try? client.receive(AppRequest.self) else { return }
+        let done = DispatchSemaphore(value: 0)
+        let box = ReplyBox()
+        DispatchQueue.main.async {
+            self.handle(request) { reply in
+                box.reply = reply
+                done.signal()
+            }
+        }
+        _ = done.wait(timeout: .now() + 3600)
+        try? client.send(box.reply ?? AppReply(ok: false, message: "timed out"))
+    }
+
+    // MARK: Main-queue handlers
+
+    private func handle(_ r: AppRequest, _ reply: @escaping (AppReply) -> Void) {
+        func fail(_ error: Error) { reply(AppReply(ok: false, message: "\(error)")) }
+        func ok(_ message: String) { reply(AppReply(ok: true, message: message, vms: library.summaries())) }
+
+        library.refresh()
+        if r.cmd == .ping { return reply(AppReply(ok: true, message: "MacVM app pid \(getpid())")) }
+        if r.cmd == .list { return reply(AppReply(ok: true, vms: library.summaries())) }
+
+        guard let name = r.name, !name.isEmpty else { return fail(MacVMError("missing VM name")) }
+
+        if r.cmd == .create {
+            var options = InstallOptions()
+            if let spec = r.install {
+                if let v = spec.cpus { options.cpus = v }
+                if let v = spec.memoryGB { options.memoryGB = UInt64(v) }
+                if let v = spec.diskGB { options.diskGB = UInt64(v) }
+                if let p = spec.ipsw { options.ipsw = URL(fileURLWithPath: (p as NSString).expandingTildeInPath) }
+                options.force = spec.force ?? false
+            }
+            do {
+                try library.create(name: name, options: options)
+                return ok("installing \(name) — follow progress with `macvm list`")
+            } catch { return fail(error) }
+        }
+
+        guard let c = library.controller(named: name) else {
+            return fail(MacVMError("no VM named \(name) in \(Library.root.path)"))
+        }
+        library.selection = c.id
+
+        switch r.cmd {
+        case .start:
+            c.note("automation: start\(r.recovery == true ? " (Recovery)" : "")\(r.snapshot.map { " resuming \($0)" } ?? "")")
+            c.start(recovery: r.recovery ?? false, resumingSnapshot: r.snapshot, debug: r.debug ?? false) { error in
+                if let error { fail(error) } else { ok("\(name) started") }
+            }
+        case .stop:
+            ok(c.stop(force: r.force ?? false))
+        case .show:
+            NSApp.activate(ignoringOtherApps: true)
+            if c.isRunningHere { c.showDisplay(activate: true) }
+            ok("showing \(name)")
+        case .snapshotSave:
+            guard let snap = r.snapshot else { return fail(MacVMError("missing snapshot name")) }
+            c.saveSnapshot(name: snap, live: r.live ?? c.isRunningHere, force: r.force ?? false) { result in
+                switch result {
+                case .success(let m): ok(m)
+                case .failure(let e): fail(e)
+                }
+            }
+        case .snapshotRestore:
+            guard let snap = r.snapshot else { return fail(MacVMError("missing snapshot name")) }
+            do { ok(try c.restoreSnapshot(snap)) } catch { fail(error) }
+        case .snapshotDelete:
+            guard let snap = r.snapshot else { return fail(MacVMError("missing snapshot name")) }
+            do { try c.deleteSnapshot(snap); ok("deleted \(snap)") } catch { fail(error) }
+        case .set:
+            guard let change = r.hardware else { return fail(MacVMError("nothing to change")) }
+            do { ok(try c.setHardware(change)) } catch { fail(error) }
+        case .addDisk:
+            do { ok("added disk\(try c.addDisk(gigabytes: r.diskGB ?? 0)).qcow2") } catch { fail(error) }
+        case .shareAdd:
+            do { ok(try c.addShare(spec: r.share ?? "")) } catch { fail(error) }
+        case .shareRemove:
+            do { try c.removeShare(r.share ?? ""); ok("removed share \(r.share ?? "")") } catch { fail(error) }
+        case .ping, .list, .create:
+            break
+        }
+    }
+}
+
+private final class ReplyBox: @unchecked Sendable {
+    var reply: AppReply?
+}

@@ -1,0 +1,148 @@
+import Foundation
+
+/// Files placed in <bundle>/guest-tools/, shared read-only into the guest at
+/// "/Volumes/My Shared Files/macvm-tools/".  Rewritten on every boot so the
+/// guest always sees the agent that matches this host build.
+enum GuestTools {
+    static let agentBinaryName = "macvm-guest-agent"
+    static let agentLabel = "io.github.roisincrtai.macvm.guest-agent"
+
+    /// Writes the scripts and copies the agent binary.  Never throws: a
+    /// missing agent binary only means `install-agent.sh` will complain.
+    static func prepare(_ bundle: VMBundle) {
+        let dir = bundle.guestToolsURL
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try write(installAgentScript, to: dir.appendingPathComponent("install-agent.sh"), executable: true)
+            try write(enableDriverDevScript, to: dir.appendingPathComponent("enable-driver-dev.sh"), executable: true)
+            try write(readme, to: dir.appendingPathComponent("README.txt"), executable: false)
+
+            let agentDest = dir.appendingPathComponent(agentBinaryName)
+            if let agent = locateAgentBinary() {
+                try copyFileData(agent, to: agentDest)
+                chmod(agentDest.path, 0o755)
+            } else {
+                log("warning: \(agentBinaryName) not found next to macvm; build with ./build.sh")
+            }
+        } catch {
+            log("warning: could not prepare guest tools: \(error)")
+        }
+    }
+
+    /// The agent ships in MacVM.app/Contents/Resources; during `swift run`
+    /// it sits next to the macvm executable.
+    static func locateAgentBinary() -> URL? {
+        var candidates: [URL] = []
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent(agentBinaryName))
+        }
+        let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        candidates.append(exe.deletingLastPathComponent().appendingPathComponent(agentBinaryName))
+        if let exeURL = Bundle.main.executableURL {
+            candidates.append(exeURL.deletingLastPathComponent().appendingPathComponent(agentBinaryName))
+        }
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    private static func write(_ text: String, to url: URL, executable: Bool) throws {
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: executable ? 0o755 : 0o644],
+                                              ofItemAtPath: url.path)
+    }
+
+    static let installAgentScript = """
+    #!/bin/bash
+    # Installs the macvm guest agent as a root LaunchDaemon (run once, in the guest):
+    #   sudo "/Volumes/My Shared Files/macvm-tools/install-agent.sh"
+    # Re-run after updating MacVM to pick up a new agent build.
+    set -euo pipefail
+    if [[ $EUID -ne 0 ]]; then echo "run with sudo" >&2; exit 1; fi
+    SRC="$(cd "$(dirname "$0")" && pwd)/\(agentBinaryName)"
+    DST=/usr/local/libexec/\(agentBinaryName)
+    PLIST=/Library/LaunchDaemons/\(agentLabel).plist
+    [[ -x "$SRC" ]] || { echo "missing $SRC — rebuild MacVM with ./build.sh" >&2; exit 1; }
+
+    mkdir -p /usr/local/libexec
+    cp -f "$SRC" "$DST"
+    chown root:wheel "$DST"
+    chmod 755 "$DST"
+    xattr -c "$DST" 2>/dev/null || true
+
+    cat > "$PLIST" <<PLIST
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>Label</key><string>\(agentLabel)</string>
+        <key>ProgramArguments</key><array><string>$DST</string></array>
+        <key>RunAtLoad</key><true/>
+        <key>KeepAlive</key><true/>
+        <key>StandardErrorPath</key><string>/var/log/\(agentBinaryName).log</string>
+        <key>StandardOutPath</key><string>/var/log/\(agentBinaryName).log</string>
+    </dict>
+    </plist>
+    PLIST
+    chown root:wheel "$PLIST"
+    chmod 644 "$PLIST"
+
+    launchctl bootout system/\(agentLabel) 2>/dev/null || true
+    launchctl bootstrap system "$PLIST"
+    launchctl enable system/\(agentLabel)
+    sleep 1
+    launchctl print system/\(agentLabel) | grep -E "state|pid" || true
+    echo "guest agent installed; from the host try: macvm exec -- sw_vers"
+    """
+
+    static let enableDriverDevScript = """
+    #!/bin/bash
+    # Lets this TEST guest load an ad-hoc-signed DriverKit extension without a
+    # provisioning profile — no device registration in the developer account.
+    #
+    # Prerequisite (once): boot to Recovery (`macvm run --recovery`, or Start
+    # in Recovery in the app), open Utilities > Terminal, run
+    #   csrutil disable
+    # and restart.  Then, in the guest:
+    #   sudo "/Volumes/My Shared Files/macvm-tools/enable-driver-dev.sh"
+    #
+    # Never do this on a real Mac: it turns off SIP and AMFI's entitlement
+    # checks for the whole system.
+    set -euo pipefail
+    if [[ $EUID -ne 0 ]]; then echo "run with sudo" >&2; exit 1; fi
+
+    if ! csrutil status | grep -qi "disabled"; then
+        echo "SIP is still enabled: boot to Recovery and run 'csrutil disable' first." >&2
+        csrutil status >&2
+        exit 1
+    fi
+
+    # Accept restricted entitlements (DriverKit, userclient-access) without a
+    # matching provisioning profile.
+    CURRENT="$(nvram boot-args 2>/dev/null | cut -f2- || true)"
+    if [[ "$CURRENT" != *amfi_get_out_of_my_way=* ]]; then
+        nvram boot-args="${CURRENT:+$CURRENT }amfi_get_out_of_my_way=1"
+    fi
+    nvram boot-args
+
+    # Load system extensions from outside /Applications, without notarization.
+    systemextensionsctl developer on || true
+
+    echo
+    echo "Done.  Reboot the guest for the boot-arg to take effect:  sudo shutdown -r now"
+    echo "Sign the driver and app ad-hoc with their entitlements (no profile), e.g."
+    echo "  codesign -f -s - --entitlements <driver>.entitlements <dext>"
+    echo "  codesign -f -s - --entitlements <app>.entitlements <app>"
+    echo "The first activation still asks for approval in System Settings > General >"
+    echo "Login Items & Extensions; approve it once in the guest window."
+    """
+
+    static let readme = """
+    macvm guest tools (read-only share, rewritten by the host on every boot)
+
+      install-agent.sh       sudo, once: installs the root LaunchDaemon that lets
+                             the host run commands here (`macvm exec -- …`).
+      enable-driver-dev.sh   sudo, once, after `csrutil disable` in Recovery:
+                             lets this test guest load ad-hoc-signed dexts.
+      \(agentBinaryName)      the agent binary install-agent.sh copies.
+    """
+}
