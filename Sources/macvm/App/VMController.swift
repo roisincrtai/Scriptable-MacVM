@@ -31,9 +31,14 @@ final class VMController: NSObject, ObservableObject, Identifiable {
     @Published private(set) var snapshotInProgress = false
     @Published private(set) var activity: [ActivityEntry] = []
     @Published private(set) var displayOpen = false
-    /// Debug mode: automation in control; guest display and controls are view-only.
+    /// Debug mode: automation drives the guest.
     @Published private(set) var debugMode = false
+    /// In debug mode, the human took control: input and controls unlocked.
+    @Published private(set) var humanControl = false
+    /// Guest display and controls are view-only (debug mode, control not taken).
+    var inputLocked: Bool { debugMode && !humanControl }
     @Published var lastError: String?
+    @Published private(set) var compactProgress: Double?
 
     private(set) var session: VMSession?
     private var installTask: InstallTask?
@@ -52,7 +57,12 @@ final class VMController: NSObject, ObservableObject, Identifiable {
     var isInstalling: Bool { installTask != nil }
     var isBusyElsewhere: Bool { externalOwner != nil && session == nil && installTask == nil }
     var canStart: Bool { installed && session == nil && installTask == nil && externalOwner == nil }
-    var canEditHardware: Bool { canStart }
+    var canEditHardware: Bool { canStart && !isSuspended }
+    var isSuspended: Bool { session == nil && bundle.isSuspended }
+    var isPaused: Bool { session?.vm.state == .paused }
+    /// DNS still to be applied in this session (waits for the guest agent).
+    private var dnsPending = false
+    private var hostnameInFlight = false
     var liveSnapshotProblem: String? { session?.liveSnapshotProblem }
     var cliPath: String { Bundle.main.executablePath ?? "macvm" }
 
@@ -69,6 +79,8 @@ final class VMController: NSObject, ObservableObject, Identifiable {
         if let externalOwner { return "in use by \(externalOwner)" }
         if !installed { return "not installed" }
         if snapshotInProgress { return "taking snapshot…" }
+        if isSuspended { return "suspended" }
+        if let compactProgress { return "compacting \(Int(compactProgress * 100))%" }
         return stateName
     }
 
@@ -92,17 +104,42 @@ final class VMController: NSObject, ObservableObject, Identifiable {
         stateName = session?.stateName ?? "stopped"
         snapshotInProgress = session?.snapshotInProgress ?? false
         let debug = session?.debugMode ?? false
+        let human = session?.humanControl ?? false
         if debug != debugMode {
             debugMode = debug
             note(debug ? "debug mode on — automation in control, view only" : "debug mode off — controls unlocked")
         }
-        display?.setLocked(debug, message: "Debug mode: automation is controlling \(name). View only.")
+        if human != humanControl {
+            humanControl = human
+            if debug { note(human ? "you took control — debug mode stays on" : "automation took control back — view only") }
+        }
+        display?.setDebug(debug, humanControl: human, name: name)
     }
 
     /// Periodic poll: the IP lease and external owners change without events.
     func poll() {
         reload()
         ip = (session != nil) ? settings.flatMap { GuestIP.lookup(macAddress: $0.macAddress) } : nil
+        if dnsPending, let session, session.vm.state == .running {
+            dnsPending = false                       // retried on failure below
+            session.applyDNS(settings?.network?.dns) { [weak self] error in
+                guard let self else { return }
+                if error == nil { self.note("DNS set in the guest: \((self.settings?.network?.dns ?? []).joined(separator: ", "))") }
+                else { self.dnsPending = true }      // agent not up yet: try again
+            }
+        }
+        // A clone names its guest at the first boot, once the agent answers.
+        if !hostnameInFlight, let host = settings?.pendingHostname, let session, session.vm.state == .running {
+            hostnameInFlight = true
+            session.applyHostname(host) { [weak self] error in
+                guard let self else { return }
+                self.hostnameInFlight = false
+                guard error == nil else { return }          // agent not up yet: next poll retries
+                _ = try? self.bundle.update { $0.pendingHostname = nil }
+                self.note("guest computer name set to \(host)")
+                self.reload()
+            }
+        }
     }
 
     func summary() -> VMSummary {
@@ -192,6 +229,7 @@ final class VMController: NSObject, ObservableObject, Identifiable {
                 self.display = nil
                 self.displayOpen = false
                 self.debugMode = false
+                self.humanControl = false
                 if let error { self.note("guest stopped with error: \(error)", error: true) } else { self.note("guest stopped") }
                 self.reload()
             }
@@ -212,8 +250,14 @@ final class VMController: NSObject, ObservableObject, Identifiable {
                 self.reload()
                 completion?(error)
             }
+            dnsPending = !(settings?.network?.dns ?? []).isEmpty
             if let snap = resumingSnapshot {
                 session.resumeLiveSnapshot(snap, completion: done)
+            } else if session.resumingSuspended {
+                session.resumeSuspended { [weak self] error in
+                    if error == nil { self?.note("resumed from suspend") }
+                    done(error)
+                }
             } else {
                 session.start(recovery: recovery, completion: done)
             }
@@ -223,6 +267,110 @@ final class VMController: NSObject, ObservableObject, Identifiable {
             reload()
             completion?(error)
         }
+    }
+
+    // MARK: Pause / suspend
+
+    func pause(completion: ((Error?) -> Void)? = nil) {
+        guard let session else { completion?(MacVMError("\(name) is not running")); return }
+        session.pause { [weak self] error in
+            self?.note(error.map { "pause failed: \($0)" } ?? "paused", error: error != nil)
+            self?.reload()
+            completion?(error)
+        }
+    }
+
+    func resume(completion: ((Error?) -> Void)? = nil) {
+        guard let session else {
+            if isSuspended { start(completion: completion) } else { completion?(MacVMError("\(name) is not running")) }
+            return
+        }
+        session.resume { [weak self] error in
+            self?.note(error.map { "resume failed: \($0)" } ?? "resumed", error: error != nil)
+            self?.reload()
+            completion?(error)
+        }
+    }
+
+    func suspend(completion: ((Result<String, Error>) -> Void)? = nil) {
+        guard let session else { completion?(.failure(MacVMError("\(name) is not running"))); return }
+        note("suspending…")
+        session.suspend { [weak self] result in
+            switch result {
+            case .success(let m): self?.note(m)
+            case .failure(let e): self?.note("suspend failed: \(e)", error: true)
+            }
+            self?.reload()
+            completion?(result)
+        }
+    }
+
+    /// Forgets a suspended state: the next start boots afresh (like after
+    /// a power cut, for the guest).
+    func discardSuspended() throws {
+        guard isSuspended else { return }
+        try FileManager.default.removeItem(at: bundle.suspendedURL)
+        note("saved state discarded; the next start boots afresh")
+        reload()
+    }
+
+    // MARK: Disks, display, network
+
+    func compact(completion: ((Result<String, Error>) -> Void)? = nil) {
+        guard session == nil, installTask == nil else {
+            completion?(.failure(MacVMError("stop \(name) before compacting its disks"))); return
+        }
+        compactProgress = 0
+        note("compacting disks…")
+        let bundle = self.bundle
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try VMOps.compact(bundle) { f in DispatchQueue.main.async { self.compactProgress = f } } }
+            DispatchQueue.main.async {
+                self.compactProgress = nil
+                switch result {
+                case .success(let m): self.note(m)
+                case .failure(let e): self.note("compact failed: \(e)", error: true)
+                }
+                self.reload()
+                completion?(result)
+            }
+        }
+    }
+
+    /// Saves the display size; a running guest is resized at once.
+    @discardableResult
+    func setDisplay(width: Int, height: Int) throws -> String {
+        settings = try VMOps.setDisplay(bundle, width: width, height: height)
+        if let display = session?.vm.graphicsDevices.first?.displays.first {
+            try display.reconfigure(sizeInPixels: CGSize(width: width, height: height))
+            note("display \(width)×\(height)")
+            return "display set to \(width)x\(height) (applied to the running guest)"
+        }
+        note("display \(width)×\(height) from the next start")
+        return "display set to \(width)x\(height)"
+    }
+
+    @discardableResult
+    func setNetwork(_ network: NetworkSettings) throws -> String {
+        let old = settings?.network
+        settings = try VMOps.setNetwork(bundle, network)
+        var parts: [String] = []
+        if old?.mode != network.mode || old?.bridgeInterface != network.bridgeInterface {
+            parts.append("\(network.mode == .nat ? "NAT" : "bridged to \(network.bridgeInterface ?? "default interface")")"
+                         + (session != nil ? " from the next start" : ""))
+        }
+        if old?.dns != network.dns {
+            parts.append("DNS " + ((network.dns ?? []).isEmpty ? "from DHCP" : (network.dns ?? []).joined(separator: ", ")))
+            if session != nil {
+                session?.applyDNS(network.dns) { [weak self] error in
+                    if let error { self?.note("DNS not applied yet (\(error)); retrying", error: false); self?.dnsPending = true }
+                    else { self?.note("DNS applied in the guest") }
+                }
+            }
+        }
+        let message = parts.isEmpty ? "network unchanged" : parts.joined(separator: "; ")
+        note("network: " + message)
+        return message
     }
 
     @discardableResult
@@ -245,9 +393,8 @@ final class VMController: NSObject, ObservableObject, Identifiable {
         }
         let s = session.settings
         let window = GuestDisplayWindow(vm: session.vm, title: name, pixelWidth: s.displayWidth, pixelHeight: s.displayHeight)
-        window.onTakeControl = { [weak self] in
-            self?.session?.debugMode = false
-        }
+        window.onTakeControl = { [weak self] in self?.takeControl() }
+        window.onReleaseControl = { [weak self] in self?.releaseControl() }
         window.onClose = { [weak self] in
             // Closing the display leaves the guest running; Show Display reopens it.
             self?.display = nil
@@ -255,7 +402,7 @@ final class VMController: NSObject, ObservableObject, Identifiable {
         }
         display = window
         session.displayView = window.view
-        window.setLocked(session.debugMode, message: "Debug mode: automation is controlling \(name). View only.")
+        window.setDebug(session.debugMode, humanControl: session.humanControl, name: name)
         displayOpen = true
         window.show(activate: activate)
     }
@@ -275,6 +422,18 @@ final class VMController: NSObject, ObservableObject, Identifiable {
     /// confirmed Take Control).
     func setDebugMode(_ on: Bool) {
         session?.debugMode = on
+        reload()
+    }
+
+    /// The human takes control in debug mode; debug mode stays on.
+    func takeControl() {
+        session?.humanControl = true
+        reload()
+    }
+
+    /// Releases control back to automation: view only again.
+    func releaseControl() {
+        session?.humanControl = false
         reload()
     }
 
@@ -351,6 +510,29 @@ final class VMController: NSObject, ObservableObject, Identifiable {
             note("restore failed: \(error)", error: true)
             throw error
         }
+    }
+
+    func renameSnapshot(_ snap: String, to newName: String) throws {
+        do {
+            try VMOps.renameSnapshot(bundle, from: snap, to: newName, disks: session?.disks?.images)
+            note("renamed snapshot \"\(snap)\" to \"\(newName)\"")
+        } catch {
+            note("rename failed: \(error)", error: true)
+            throw error
+        }
+        reload()
+    }
+
+    /// The guest account macvm uses for automation (login, sudo, approvals).
+    /// Stored in vm.yaml; the account itself lives in the guest.
+    func setAccount(user: String, password: String, fullName: String?) throws {
+        let u = user.trimmingCharacters(in: .whitespaces)
+        guard !u.isEmpty, !password.isEmpty else { throw MacVMError("user and password are both needed") }
+        try bundle.update { s in
+            s.guestAccount = GuestAccount(fullName: fullName ?? s.guestAccount?.fullName ?? u, user: u, password: password)
+        }
+        note("guest account set to \(u)")
+        reload()
     }
 
     func deleteSnapshot(_ snap: String) throws {

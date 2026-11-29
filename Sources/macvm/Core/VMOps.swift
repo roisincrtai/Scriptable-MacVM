@@ -6,6 +6,13 @@ import Virtualization
 /// qcow2 disks either takes the VM's lock or, when the caller runs the VM
 /// itself, uses its already-open disks (`disks:`).
 enum VMOps {
+    /// Changes that would make a suspended VM's saved state unusable.
+    static func refuseIfSuspended(_ bundle: VMBundle, _ what: String) throws {
+        if bundle.isSuspended {
+            throw MacVMError("\(bundle.name) is suspended: start it (it resumes) or discard the saved state before you \(what)")
+        }
+    }
+
     static func withLock<T>(_ bundle: VMBundle, _ purpose: String, _ body: () throws -> T) throws -> T {
         let lock: BundleLock
         do { lock = try BundleLock.acquire(bundle, purpose: purpose) } catch {
@@ -35,7 +42,8 @@ enum VMOps {
     /// Reverts a stopped VM to a snapshot.  Returns its metadata.
     @discardableResult
     static func restoreSnapshot(_ bundle: VMBundle, name: String) throws -> SnapshotMeta {
-        try withLock(bundle, "snapshot") {
+        try refuseIfSuspended(bundle, "restore a snapshot")
+        return try withLock(bundle, "snapshot") {
             let store = SnapshotStore(bundle: bundle)
             let meta = try store.meta(name)
             try store.restore(name, disks: try store.openDisks())
@@ -44,7 +52,7 @@ enum VMOps {
     }
 
     /// Deletes a snapshot.  Pass `disks` when the caller is running the VM.
-    static func deleteSnapshot(_ bundle: VMBundle, name: String, disks: [QCOW2Image]? = nil) throws {
+    static func deleteSnapshot(_ bundle: VMBundle, name: String, disks: [QCOW2Disk]? = nil) throws {
         let store = SnapshotStore(bundle: bundle)
         guard store.exists(name) else { throw MacVMError("no snapshot named \"\(name)\"") }
         if let disks {
@@ -52,6 +60,173 @@ enum VMOps {
         } else {
             try withLock(bundle, "snapshot") { try store.delete(name, disks: try store.openDisks()) }
         }
+    }
+
+    // MARK: Rename
+
+    /// Renames a stopped VM (its folder).  Linked clones that point at it
+    /// (as parent or as the owner of their disk files) follow.
+    static func renameVM(_ bundle: VMBundle, to newName: String) throws {
+        try Library.validate(name: newName)
+        let dest = bundle.sibling(newName)
+        guard !FileManager.default.fileExists(atPath: dest.url.path) else { throw MacVMError("\(dest.url.path) already exists") }
+        try refuseIfRunningLinked(bundle)
+        let children = linkedChildren(of: bundle), dependents = linkedDependents(of: bundle)
+        try withLock(bundle, "rename") {
+            try FileManager.default.moveItem(at: bundle.url, to: dest.url)
+        }
+        for c in Set((children + dependents).map(\.url)).map({ VMBundle(url: $0) }) {
+            try c.update { s in
+                if s.linked?.parent == bundle.name { s.linked?.parent = newName }
+                if s.linked?.storage == bundle.name { s.linked?.storage = newName }
+            }
+        }
+    }
+
+    /// A VM whose files other running VMs use cannot move.
+    private static func refuseIfRunningLinked(_ bundle: VMBundle) throws {
+        for d in linkedDependents(of: bundle) where BundleLock.holder(d) != nil {
+            throw MacVMError("\(d.name) is running on \(bundle.name)'s disks: stop it first")
+        }
+    }
+
+    /// Renames a snapshot: its record, side files and disk entries.  Pass
+    /// `disks` when the caller is running the VM.  Clones made from it keep
+    /// pointing at it.
+    static func renameSnapshot(_ bundle: VMBundle, from old: String, to new: String, disks: [QCOW2Disk]? = nil) throws {
+        try SnapshotStore.validate(name: new)
+        let store = SnapshotStore(bundle: bundle)
+        _ = try store.meta(old)
+        guard !store.exists(new) else { throw MacVMError("snapshot \"\(new)\" already exists") }
+        func body(_ disks: [QCOW2Disk]) throws {
+            for disk in disks where disk.hasSnapshot(old) {
+                try disk.renameSnapshot(old, to: new)
+                try disk.flush()
+            }
+            if FileManager.default.fileExists(atPath: store.directory(old).path) {
+                try FileManager.default.moveItem(at: store.directory(old), to: store.directory(new))
+            }
+            try bundle.update { s in
+                if let i = s.snapshots?.firstIndex(where: { $0.name == old }) { s.snapshots?[i].name = new }
+            }
+            for c in linkedChildren(of: bundle) {
+                try c.update { s in if s.linked?.snapshot == old { s.linked?.snapshot = new } }
+            }
+        }
+        if let disks { try body(disks) } else { try withLock(bundle, "snapshot") { try body(try store.openDisks()) } }
+    }
+
+    // MARK: Linked clones
+
+    /// Creates linked clone `name` of `source` at its snapshot `snapshot`.
+    /// The clone gets no disk files: its disks are new heads inside the
+    /// tree root's images, sharing every cluster of the snapshot until the
+    /// clone writes.  It is a machine of its own — a new machine identifier
+    /// and MAC address, NAT networking, and its guest's computer name is set
+    /// to `hostname` (default: `name`) at its first boot.  A live
+    /// snapshot's memory state belongs to the source's hardware identity,
+    /// so the clone boots afresh.  `source` may be running, and may itself
+    /// be a linked clone (the new one then shares the same root images).
+    @discardableResult
+    static func clone(_ source: VMBundle, snapshot: String, name: String, hostname: String? = nil) throws -> VMSettings {
+        try Library.validate(name: name)
+        let dest = source.sibling(name)
+        guard !FileManager.default.fileExists(atPath: dest.url.path) else {
+            throw MacVMError("\(dest.url.path) already exists")
+        }
+        let host = hostname ?? name
+        guard isHostname(host) else {
+            throw MacVMError("computer names may use letters, digits and '-' (got \"\(host)\")")
+        }
+        let src = try source.loadSettings()
+        guard src.installed == true else { throw MacVMError("\(source.name) is not installed yet") }
+        let meta = try SnapshotStore(bundle: source).meta(snapshot)
+        let disks = Array(try source.openDisks(src).prefix(meta.diskCount ?? src.diskSizes.count))
+        let head = "clone:" + UUID().uuidString.lowercased()
+
+        var made: [QCOW2Disk] = []
+        do {
+            for disk in disks {
+                try disk.image.createHead(head, from: disk.entryName(snapshot))
+                made.append(disk)
+            }
+            for disk in made { try disk.flush() }
+            try dest.createDirectory()
+            let nvram = SnapshotStore(bundle: source).directory(snapshot).appendingPathComponent(source.auxStorageURL.lastPathComponent)
+            try copyFileData(FileManager.default.fileExists(atPath: nvram.path) ? nvram : source.auxStorageURL,
+                             to: dest.auxStorageURL)
+            var s = src
+            s.macAddress = VZMACAddress.randomLocallyAdministered().string
+            s.machineIdentifier = VZMacMachineIdentifier().dataRepresentation
+            s.snapshots = nil
+            s.pendingHostname = host
+            // Its own address (assigned below); only DNS carries over.
+            s.network = PrivateNetworkConfig.load().newVMNetwork(dns: src.network?.dns)
+            s.diskBytes = disks[0].size
+            s.extraDiskBytes = disks.count > 1 ? disks.dropFirst().map(\.size) : nil
+            if let v = meta.cpuCount { s.cpuCount = v }
+            if let v = meta.memoryBytes { s.memoryBytes = v }
+            if let v = meta.displayWidth { s.displayWidth = v }
+            if let v = meta.displayHeight { s.displayHeight = v }
+            s.shares = meta.shares.isEmpty ? nil : meta.shares
+            s.linked = LinkedClone(parent: source.name, snapshot: snapshot,
+                                   storage: source.storage(src).name, head: head)
+            try dest.save(s)
+            try PrivateNetwork.ensureAddress(dest)
+            return try dest.loadSettings()
+        } catch {
+            for disk in made { try? disk.image.deleteSnapshot(name: head) }
+            try? FileManager.default.removeItem(at: dest.url)
+            throw error
+        }
+    }
+
+    /// VMs cloned from `bundle` (its children in the VM tree).
+    static func linkedChildren(of bundle: VMBundle) -> [VMBundle] {
+        siblings(of: bundle).filter { (try? $0.loadSettings())?.linked?.parent == bundle.name }
+    }
+
+    /// Every VM whose disks live in `bundle`'s image files.
+    static func linkedDependents(of bundle: VMBundle) -> [VMBundle] {
+        siblings(of: bundle).filter { (try? $0.loadSettings())?.linked?.storage == bundle.name }
+    }
+
+    private static func siblings(of bundle: VMBundle) -> [VMBundle] {
+        let parent = bundle.url.deletingLastPathComponent()
+        let urls = (try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)) ?? []
+        return urls.map { VMBundle(url: $0) }.filter { $0.url.lastPathComponent != bundle.name && $0.exists }
+    }
+
+    /// Deletes a stopped VM.  A linked clone gives its disks (heads) and its
+    /// snapshots back to the base images and its folder is removed; a
+    /// standalone VM's folder goes to the Trash.  A VM that others were
+    /// cloned from cannot be deleted while those clones exist.
+    static func deleteVM(_ bundle: VMBundle) throws {
+        if let child = linkedChildren(of: bundle).first ?? linkedDependents(of: bundle).first {
+            throw MacVMError("\(child.name) is a linked clone of \(bundle.name): delete it first")
+        }
+        let linked = try withLock(bundle, "delete") { () -> Bool in
+            let s = try bundle.loadSettings()
+            if s.linked != nil {
+                for disk in try bundle.openDisks(s) {
+                    for snap in s.snapshots ?? [] where disk.hasSnapshot(snap.name) { try disk.deleteSnapshot(snap.name) }
+                    if let head = disk.head, disk.image.hasEntry(head) { try disk.image.deleteSnapshot(name: head) }
+                    try disk.flush()
+                }
+            }
+            return s.linked != nil
+        }
+        if linked {
+            try FileManager.default.removeItem(at: bundle.url)
+        } else {
+            try FileManager.default.trashItem(at: bundle.url, resultingItemURL: nil)
+        }
+    }
+
+    static func isHostname(_ text: String) -> Bool {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+        return !text.isEmpty && text.count <= 63 && !text.hasPrefix("-") && !text.hasSuffix("-")
+            && text.unicodeScalars.allSatisfy { allowed.contains($0) }
     }
 
     // MARK: Settings
@@ -65,7 +240,8 @@ enum VMOps {
 
     /// Changes CPUs / memory / display size of a stopped VM.
     static func setHardware(_ bundle: VMBundle, _ change: HardwareChange) throws -> VMSettings {
-        try withLock(bundle, "settings") {
+        try refuseIfSuspended(bundle, "change hardware")
+        return try withLock(bundle, "settings") {
             var s = try bundle.loadSettings()
             if let cpus = change.cpus {
                 let range = VZVirtualMachineConfiguration.minimumAllowedCPUCount...VZVirtualMachineConfiguration.maximumAllowedCPUCount
@@ -93,8 +269,10 @@ enum VMOps {
     /// Adds diskN.qcow2 of `gigabytes` to a stopped VM.  Returns its index.
     static func addDisk(_ bundle: VMBundle, gigabytes: Int) throws -> Int {
         guard gigabytes > 0 else { throw MacVMError("disk size must be positive") }
+        try refuseIfSuspended(bundle, "add a disk")
         return try withLock(bundle, "settings") {
             var s = try bundle.loadSettings()
+            guard s.linked == nil else { throw MacVMError("\(bundle.name) is a linked clone: its disks live in \(s.linked!.storage)") }
             let index = s.diskSizes.count
             let bytes = UInt64(gigabytes) << 30
             try QCOW2Image.create(at: bundle.diskURL(index), size: bytes)
@@ -102,6 +280,69 @@ enum VMOps {
             try bundle.save(s)
             return index
         }
+    }
+
+    /// Compacts every disk of a stopped VM (see QCOW2Image.compact).
+    /// Guest-visible data and snapshots are unchanged, so a suspended VM can
+    /// be compacted too.  Returns a summary.
+    static func compact(_ bundle: VMBundle, progress: ((Double) -> Void)? = nil) throws -> String {
+        try withLock(bundle, "compact") {
+            let settings = try bundle.loadSettings()
+            if let link = settings.linked {
+                throw MacVMError("\(bundle.name) is a linked clone: compact \(link.storage), whose files hold its disks")
+            }
+            var before: UInt64 = 0, after: UInt64 = 0
+            let count = settings.diskSizes.count
+            for i in 0..<count {
+                let img = try DiskRegistry.image(bundle.diskURL(i))
+                let r = try img.compact { f in progress?((Double(i) + f) / Double(count)) }
+                before += r.hostBytesBefore
+                after += r.hostBytesAfter
+            }
+            return "compacted \(count) disk(s): \(formatBytes(before)) → \(formatBytes(after)) on the host"
+        }
+    }
+
+    /// Network mode, bridge interface and DNS.  The attachment applies at the
+    /// next boot; DNS also applies to a running guest (the caller does that).
+    static func setNetwork(_ bundle: VMBundle, _ network: NetworkSettings) throws -> VMSettings {
+        if network.mode == .bridged, let iface = network.bridgeInterface,
+           !bridgeableInterfaces().contains(where: { $0.id == iface }) {
+            throw MacVMError("no host interface \(iface); available: " + bridgeableInterfaces().map(\.id).joined(separator: ", "))
+        }
+        for server in network.dns ?? [] where !isIPAddress(server) {
+            throw MacVMError("\(server) is not an IPv4 or IPv6 address")
+        }
+        if let ip = network.ip {
+            let config = PrivateNetworkConfig.load()
+            let (net, p) = try config.parsedSubnet()
+            guard let addr = PrivateNetwork.parse(ip), addr & (~UInt32(0) << (32 - p)) == net,
+                  addr > net + 1, addr < net | ~(~UInt32(0) << (32 - p)) else {
+                throw MacVMError("\(ip) is not a VM address in the private network \(config.subnet)")
+            }
+            if let other = PrivateNetwork.allocations().first(where: { $0.ip == ip && $0.name != bundle.name }) {
+                throw MacVMError("\(ip) is already \(other.name)'s address")
+            }
+        }
+        var s = try bundle.loadSettings()
+        s.network = (network == NetworkSettings()) ? nil : network
+        try bundle.save(s)
+        return s
+    }
+
+    /// Display size; also allowed while running (applied live by the caller).
+    static func setDisplay(_ bundle: VMBundle, width: Int, height: Int) throws -> VMSettings {
+        guard (640...8192).contains(width), (480...8192).contains(height) else { throw MacVMError("display size out of range") }
+        var s = try bundle.loadSettings()
+        s.displayWidth = width
+        s.displayHeight = height
+        try bundle.save(s)
+        return s
+    }
+
+    static func isIPAddress(_ text: String) -> Bool {
+        var v4 = in_addr(), v6 = in6_addr()
+        return inet_pton(AF_INET, text, &v4) == 1 || inet_pton(AF_INET6, text, &v6) == 1
     }
 
     /// Shares apply at the next boot, so they can change while running.

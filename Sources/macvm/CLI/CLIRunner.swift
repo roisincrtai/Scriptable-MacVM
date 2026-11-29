@@ -50,7 +50,7 @@ final class CLIRunner: NSObject {
         session.onActivity = { text, isError in log((isError ? "error: " : "") + text) }
         session.onStateChange = { [weak self] in
             guard let self, let session = self.session else { return }
-            self.display?.setLocked(session.debugMode, message: "Debug mode: automation is controlling \(self.bundle.name). View only.")
+            self.display?.setDebug(session.debugMode, humanControl: session.humanControl, name: self.bundle.name)
         }
         session.disks?.onError = { log("disk: \($0)") }
         session.onStop = { error in
@@ -107,13 +107,14 @@ final class CLIRunner: NSObject {
         let window = GuestDisplayWindow(vm: session.vm,
                                         title: "macvm — \(bundle.name)" + (options.recovery ? " (Recovery)" : ""),
                                         pixelWidth: s.displayWidth, pixelHeight: s.displayHeight)
-        window.onTakeControl = { [weak self] in self?.session?.debugMode = false }
+        window.onTakeControl = { [weak self] in self?.session?.humanControl = true }
+        window.onReleaseControl = { [weak self] in self?.session?.humanControl = false }
         window.shouldClose = { [weak self] in
             if let session = self?.session { log(session.stop()) }
             return false
         }
         session.displayView = window.view
-        window.setLocked(session.debugMode, message: "Debug mode: automation is controlling \(bundle.name). View only.")
+        window.setDebug(session.debugMode, humanControl: session.humanControl, name: bundle.name)
         window.show(activate: !options.debug)
         display = window
     }

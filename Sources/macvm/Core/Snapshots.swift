@@ -81,16 +81,15 @@ struct SnapshotStore {
 
     /// Opens the VM's disks for an offline operation.  The caller must hold
     /// the BundleLock (so no running VM is writing them).
-    func openDisks() throws -> [QCOW2Image] {
-        let settings = try bundle.loadSettings()
-        return try settings.diskSizes.indices.map { try QCOW2Image(url: bundle.diskURL($0)) }
+    func openDisks() throws -> [QCOW2Disk] {
+        try bundle.openDisks(try bundle.loadSettings())
     }
 
     /// Starts a snapshot: returns an empty scratch directory.  A live
     /// snapshot writes State.vzvmsave into it before calling `commit`.
-    func begin(_ name: String, force: Bool, disks: [QCOW2Image]) throws -> URL {
+    func begin(_ name: String, force: Bool, disks: [QCOW2Disk]) throws -> URL {
         try SnapshotStore.validate(name: name)
-        if exists(name) || disks.contains(where: { $0.snapshots.contains { $0.name == name } }) {
+        if exists(name) || disks.contains(where: { $0.hasSnapshot(name) }) {
             guard force else { throw MacVMError("snapshot \"\(name)\" already exists (use --force to replace it)") }
             try delete(name, disks: disks)
         }
@@ -103,12 +102,12 @@ struct SnapshotStore {
     /// Takes the qcow2 snapshot of every disk, saves the NVRAM, records the
     /// snapshot in vm.yaml.  The disks must be quiet (VM stopped, or paused
     /// for a live snapshot).
-    func commit(_ name: String, scratch: URL, live: Bool, shares: [ShareRecord], disks: [QCOW2Image]) throws {
-        var done: [QCOW2Image] = []
+    func commit(_ name: String, scratch: URL, live: Bool, shares: [ShareRecord], disks: [QCOW2Disk]) throws {
+        var done: [QCOW2Disk] = []
         do {
             for disk in disks {
                 try disk.flush()
-                try disk.createSnapshot(name: name)
+                try disk.createSnapshot(name)
                 try disk.flush()
                 done.append(disk)
             }
@@ -124,7 +123,7 @@ struct SnapshotStore {
                 s.snapshots = (s.snapshots ?? []).filter { $0.name != name } + [meta]
             }
         } catch {
-            for disk in done { try? disk.deleteSnapshot(name: name) }
+            for disk in done { try? disk.deleteSnapshot(name) }
             try? FileManager.default.removeItem(at: directory(name))
             throw error
         }
@@ -136,10 +135,10 @@ struct SnapshotStore {
 
     /// Reverts the disks to the snapshot and restores NVRAM and the
     /// hardware settings it was taken with.  The VM must be stopped.
-    func restore(_ name: String, disks: [QCOW2Image]) throws {
+    func restore(_ name: String, disks: [QCOW2Disk]) throws {
         let meta = try meta(name)
         let snapshotDisks = Array(disks.prefix(meta.diskCount ?? disks.count))
-        for disk in snapshotDisks where !disk.snapshots.contains(where: { $0.name == name }) {
+        for disk in snapshotDisks where !disk.hasSnapshot(name) {
             throw MacVMError("\(disk.url.lastPathComponent) has no snapshot \"\(name)\"")
         }
         for disk in snapshotDisks {
@@ -159,9 +158,9 @@ struct SnapshotStore {
         }
     }
 
-    func delete(_ name: String, disks: [QCOW2Image]) throws {
-        for disk in disks where disk.snapshots.contains(where: { $0.name == name }) {
-            try disk.deleteSnapshot(name: name)
+    func delete(_ name: String, disks: [QCOW2Disk]) throws {
+        for disk in disks where disk.hasSnapshot(name) {
+            try disk.deleteSnapshot(name)
             try disk.flush()
         }
         try? FileManager.default.removeItem(at: directory(name))

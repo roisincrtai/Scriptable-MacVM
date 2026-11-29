@@ -17,6 +17,14 @@ struct MacVMApp: App {
                 Button("New Virtual Machine…") { library.showCreate = true }
                     .keyboardShortcut("n")
             }
+            CommandGroup(after: .windowList) {
+                ActivityMenuItem().environmentObject(library)
+            }
+        }
+
+        WindowGroup("Activity", id: "activity", for: String.self) { $id in
+            ActivityWindow(controllerID: id)
+                .environmentObject(library)
         }
 
     }
@@ -46,5 +54,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+}
+
+/// Window › Activity Log: the selected VM's log in its own window.
+private struct ActivityMenuItem: View {
+    @EnvironmentObject private var library: LibraryModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Activity Log") {
+            let id = library.snapshotSelection?.0.id ?? library.controller(library.selection)?.id
+            if let id { openWindow(id: "activity", value: id) }
+        }
+        .keyboardShortcut("l", modifiers: [.command, .option])
     }
 }

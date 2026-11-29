@@ -59,6 +59,12 @@ final class AppServer {
         if r.cmd == .ping { return reply(AppReply(ok: true, message: "MacVM app pid \(getpid())")) }
         if r.cmd == .list { return reply(AppReply(ok: true, vms: library.summaries())) }
 
+        if r.cmd == .networkShow { return reply(AppReply(ok: true, message: NetworkReport.text())) }
+        if r.cmd == .networkSet {
+            guard let config = r.networkConfig else { return fail(MacVMError("missing network settings")) }
+            do { return ok(try library.applyNetwork(config)) } catch { return fail(error) }
+        }
+
         guard let name = r.name, !name.isEmpty else { return fail(MacVMError("missing VM name")) }
 
         if r.cmd == .create {
@@ -82,6 +88,20 @@ final class AppServer {
         library.selection = c.id
 
         switch r.cmd {
+        case .clone:
+            guard let snap = r.snapshot, let newName = r.newName else { return fail(MacVMError("clone needs a snapshot and a new name")) }
+            do {
+                try library.clone(c, snapshot: snap, name: newName, hostname: r.hostname)
+                ok("linked clone \(newName) of \(name) at \"\(snap)\"")
+            } catch { fail(error) }
+        case .delete:
+            do { try library.delete(c); ok("deleted \(name)") } catch { fail(error) }
+        case .rename:
+            guard let newName = r.newName else { return fail(MacVMError("missing new name")) }
+            do { try library.rename(c, to: newName); ok("renamed \(name) to \(newName)") } catch { fail(error) }
+        case .snapshotRename:
+            guard let snap = r.snapshot, let newName = r.newName else { return fail(MacVMError("missing snapshot or new name")) }
+            do { try c.renameSnapshot(snap, to: newName); ok("renamed snapshot \(snap) to \(newName)") } catch { fail(error) }
         case .start:
             c.note("automation: start\(r.recovery == true ? " (Recovery)" : "")\(r.snapshot.map { " resuming \($0)" } ?? "")")
             c.start(recovery: r.recovery ?? false, resumingSnapshot: r.snapshot, debug: r.debug ?? false) { error in
@@ -109,14 +129,31 @@ final class AppServer {
             do { try c.deleteSnapshot(snap); ok("deleted \(snap)") } catch { fail(error) }
         case .set:
             guard let change = r.hardware else { return fail(MacVMError("nothing to change")) }
+            // A display-only change is allowed while running (applied live).
+            if change.cpus == nil, change.memoryGB == nil, let w = change.displayWidth, let h = change.displayHeight {
+                do { ok(try c.setDisplay(width: w, height: h)) } catch { fail(error) }
+                return
+            }
             do { ok(try c.setHardware(change)) } catch { fail(error) }
+        case .setNetwork:
+            guard let net = r.network else { return fail(MacVMError("nothing to change")) }
+            do { ok(try c.setNetwork(net)) } catch { fail(error) }
+        case .compact:
+            c.compact { result in
+                switch result {
+                case .success(let m): ok(m)
+                case .failure(let e): fail(e)
+                }
+            }
+        case .discardState:
+            do { try c.discardSuspended(); ok("saved state of \(name) discarded") } catch { fail(error) }
         case .addDisk:
             do { ok("added disk\(try c.addDisk(gigabytes: r.diskGB ?? 0)).qcow2") } catch { fail(error) }
         case .shareAdd:
             do { ok(try c.addShare(spec: r.share ?? "")) } catch { fail(error) }
         case .shareRemove:
             do { try c.removeShare(r.share ?? ""); ok("removed share \(r.share ?? "")") } catch { fail(error) }
-        case .ping, .list, .create:
+        case .ping, .list, .create, .networkShow, .networkSet:
             break
         }
     }

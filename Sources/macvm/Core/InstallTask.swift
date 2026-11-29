@@ -6,6 +6,9 @@ struct InstallOptions {
     var cpus: Int = 4
     var memoryGB: UInt64 = 8
     var diskGB: UInt64 = 80
+    var displayWidth: Int = 1920
+    var displayHeight: Int = 1200
+    var network: NetworkSettings?
     var force = false
 }
 
@@ -156,7 +159,10 @@ final class InstallTask {
                                       memoryBytes: memory,
                                       diskBytes: options.diskGB << 30,
                                       macAddress: VZMACAddress.randomLocallyAdministered().string,
+                                      displayWidth: options.displayWidth,
+                                      displayHeight: options.displayHeight,
                                       shares: [])
+            settings.network = options.network
 
             settings.installed = false
             settings.hardwareModel = model.dataRepresentation

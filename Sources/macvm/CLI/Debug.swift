@@ -26,13 +26,13 @@ enum DebugCommands {
             let sock = try p.required("SOCKET")
             try p.finish()
             let img = try QCOW2Image(url: URL(fileURLWithPath: file))
-            let server = NBDServer(path: sock, exports: ["disk0": img], defaultExport: "disk0")
+            let server = NBDServer(path: sock, exports: ["disk0": QCOW2Disk(image: img, head: nil)], defaultExport: "disk0")
             server.onError = { log($0) }
             try server.start()
             log("serving \(file) at \(server.url(for: "disk0").absoluteString)")
             dispatchMain()
         }
-        guard tool == "qcow2" else { throw MacVMError("usage: macvm debug qcow2 <create|info|check|snapshot|selftest|read|write> … | macvm debug nbd FILE SOCKET") }
+        guard tool == "qcow2" else { throw MacVMError("usage: macvm debug qcow2 <create|info|check|snapshot|compact|selftest|read|write> … | macvm debug nbd FILE SOCKET") }
         let action = try p.required("action")
         switch action {
         case "create":
@@ -74,6 +74,12 @@ enum DebugCommands {
             }
             try img.flush()
             print("\(op) \(name): ok")
+
+        case "compact":
+            let img = try QCOW2Image(url: URL(fileURLWithPath: try p.required("FILE")))
+            try p.finish()
+            let r = try img.compact()
+            print("freed \(r.zeroClustersFreed) zero cluster(s); host space \(formatBytes(r.hostBytesBefore)) -> \(formatBytes(r.hostBytesAfter))")
 
         case "write":
             // macvm debug qcow2 write FILE OFFSET SRC — copy SRC's bytes in at OFFSET
@@ -123,42 +129,51 @@ enum DebugCommands {
         let size: UInt64 = 96 << 20
         try QCOW2Image.create(at: file, size: size)
         var img = try QCOW2Image(url: file)
-        var shadow = Data(count: Int(size))
+        // Trees: "" is the active disk, others are linked-clone heads.
+        var shadows: [String: Data] = ["": Data(count: Int(size))]
         var snaps: [String: Data] = [:]
         var rng = SplitMix(seed: seed)
         var ops: [String: Int] = [:]
+        var headCount = 0
+        func h(_ tree: String) -> String? { tree.isEmpty ? nil : tree }
 
         func verify(_ label: String) throws {
-            let actual = try img.read(offset: 0, length: Int(size))
-            if actual != shadow {
-                let first = zip(actual, shadow).enumerated().first { $0.element.0 != $0.element.1 }?.offset ?? -1
-                throw MacVMError("selftest: content mismatch after \(label) at byte \(first)")
+            for (tree, expected) in shadows.sorted(by: { $0.key < $1.key }) {
+                let actual = try img.read(offset: 0, length: Int(size), head: h(tree))
+                if actual != expected {
+                    let first = zip(actual, expected).enumerated().first { $0.element.0 != $0.element.1 }?.offset ?? -1
+                    throw MacVMError("selftest: content mismatch in \(tree.isEmpty ? "active disk" : tree) after \(label) at byte \(first)")
+                }
             }
             let r = try img.check()
             if !r.ok { throw MacVMError("selftest: check failed after \(label): \(r.errors.prefix(3).joined(separator: "; "))") }
+            if r.leaked > 0 { throw MacVMError("selftest: \(r.leaked) leaked cluster(s) after \(label)") }
         }
 
         for round in 1...rounds {
             let r = rng.next() % 100
+            let tree = shadows.keys.sorted()[Int(rng.next() % UInt64(shadows.count))]
             switch r {
-            case 0..<60:                                   // write
+            case 0..<50:                                   // write
                 let len = Int(1 + rng.next() % 300_000)
                 let off = rng.next() % (size - UInt64(len))
                 var bytes = Data(count: len)
-                bytes.withUnsafeMutableBytes { raw in
-                    for i in stride(from: 0, to: len, by: 8) {
-                        var v = rng.next()
-                        memcpy(raw.baseAddress! + i, &v, min(8, len - i))
+                if rng.next() % 5 != 0 {                    // 1 in 5 writes zeros (work for compact)
+                    bytes.withUnsafeMutableBytes { raw in
+                        for i in stride(from: 0, to: len, by: 8) {
+                            var v = rng.next()
+                            memcpy(raw.baseAddress! + i, &v, min(8, len - i))
+                        }
                     }
                 }
-                try img.write(bytes, offset: off)
-                shadow.replaceSubrange(Int(off)..<(Int(off) + len), with: bytes)
+                try img.write(bytes, offset: off, head: h(tree))
+                shadows[tree]!.replaceSubrange(Int(off)..<(Int(off) + len), with: bytes)
                 ops["write", default: 0] += 1
-            case 60..<70:                                  // discard / write-zeroes
+            case 50..<58:                                  // discard / write-zeroes
                 let len = UInt64(1 + rng.next() % 600_000)
                 let off = rng.next() % (size - len)
                 let zero = rng.next() % 2 == 0
-                try img.discard(offset: off, length: len, zeroPartial: zero)
+                try img.discard(offset: off, length: len, zeroPartial: zero, head: h(tree))
                 // Whole clusters become zeros; partial edges only when zeroing.
                 let cs = UInt64(img.clusterSize)
                 var pos = off
@@ -166,43 +181,61 @@ enum DebugCommands {
                     let inC = pos % cs
                     let n = min(off + len - pos, cs - inC)
                     if (inC == 0 && n == cs) || zero {
-                        shadow.replaceSubrange(Int(pos)..<Int(pos + n), with: Data(count: Int(n)))
+                        shadows[tree]!.replaceSubrange(Int(pos)..<Int(pos + n), with: Data(count: Int(n)))
                     }
                     pos += n
                 }
                 ops[zero ? "zero" : "trim", default: 0] += 1
-            case 70..<80:                                  // snapshot
+            case 58..<67:                                  // snapshot of any tree
                 let name = "s\(round)"
-                try img.createSnapshot(name: name)
-                snaps[name] = shadow
+                try img.createSnapshot(name: name, head: h(tree))
+                snaps[name] = shadows[tree]!
                 ops["snapshot", default: 0] += 1
-            case 80..<88:                                  // revert
+            case 67..<74:                                  // revert any tree
                 guard let name = snaps.keys.sorted().randomElement(using: &rng) else { continue }
-                try img.revert(to: name)
-                shadow = snaps[name]!
+                try img.revert(to: name, head: h(tree))
+                shadows[tree] = snaps[name]!
                 ops["revert", default: 0] += 1
-            case 88..<94:                                  // delete
+            case 74..<80:                                  // delete a snapshot
                 guard let name = snaps.keys.sorted().randomElement(using: &rng) else { continue }
                 try img.deleteSnapshot(name: name)
                 snaps.removeValue(forKey: name)
                 ops["delete", default: 0] += 1
+            case 80..<87:                                  // linked clone: new head
+                guard let name = snaps.keys.sorted().randomElement(using: &rng), shadows.count < 6 else { continue }
+                headCount += 1
+                let head = "clone:t\(headCount)"
+                try img.createHead(head, from: name)
+                shadows[head] = snaps[name]!
+                ops["head", default: 0] += 1
+            case 87..<89:                                  // compact: contents must not change
+                let before = try img.allocatedBytes()
+                _ = try img.compact()
+                if try img.allocatedBytes() > before { throw MacVMError("selftest: compact grew the image") }
+                ops["compact", default: 0] += 1
+            case 89..<91:                                  // delete a clone's head
+                guard let head = shadows.keys.filter({ !$0.isEmpty }).sorted().randomElement(using: &rng) else { continue }
+                try img.deleteSnapshot(name: head)
+                shadows.removeValue(forKey: head)
+                ops["unhead", default: 0] += 1
             default:                                       // reopen
                 try img.flush()
                 img = try QCOW2Image(url: file)
                 ops["reopen", default: 0] += 1
             }
-            if round % 25 == 0 || r >= 70 { try verify("round \(round)") }
+            if round % 25 == 0 || r >= 58 { try verify("round \(round)") }
         }
         // Every surviving snapshot must still hold exactly what it held.
         for (name, expected) in snaps.sorted(by: { $0.key < $1.key }) {
             try img.revert(to: name)
-            shadow = expected
+            shadows[""] = expected
             try verify("final revert to \(name)")
         }
+        let shadow = shadows[""]!
         try img.flush()
         try shadow.write(to: dir.appendingPathComponent("selftest.expected.raw"))
         let summary = ops.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
-        print("selftest OK: \(rounds) rounds (\(summary)); \(snaps.count) snapshot(s) remain; "
+        print("selftest OK: \(rounds) rounds (\(summary)); \(snaps.count) snapshot(s) and \(shadows.count - 1) clone head(s) remain; "
               + "allocated \(formatBytes(try img.allocatedBytes()))")
         print("image: \(file.path)")
     }

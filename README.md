@@ -56,6 +56,13 @@ another).
 | `console.log` | serial console capture |
 | `.lock`, `control.sock`, `nbd.sock` | runtime only |
 
+A linked clone's folder holds only `vm.yaml` (with a `linked:` entry naming
+its parent VM, the snapshot it runs on, and the VM whose disk files hold its
+data) and `nvram.bin`: its disks are heads inside the base VM's qcow2 files.
+
+`network.yaml` in the library root holds the network settings shared by all
+VMs.
+
 macOS restore images download to `~/Downloads`, resumably, and are reused.
 
 ## Using it
@@ -70,17 +77,63 @@ $M install dev                          # create "dev" and install macOS, with p
 $M start dev                            # boot it in the app
 $M status dev
 $M stop dev
+$M pause dev; $M resume dev             # freeze / continue in memory
+$M suspend dev                          # save state to disk and stop; the next start resumes
 $M set dev --cpus 6 --memory 12         # VM stopped
+$M set dev --display 2560x1600          # also applies to a running guest
+$M set dev --ip 172.16.0.20             # its fixed address on the private network
 $M disk dev add 64
+$M disk dev compact                     # VM stopped: give back host space
 $M share dev add src=~/src:ro           # "/Volumes/My Shared Files/src" from the next boot
 $M snapshot dev save clean              # VM stopped: disks + NVRAM
 $M snapshot dev save before --live      # VM running: memory included
 $M snapshot dev restore clean
 $M start dev --resume before            # continue from a live snapshot
+$M clone dev dev2 --snapshot clean      # linked VM on a snapshot (dev may run)
+$M rename dev2 dev-b; $M delete dev-b
+$M snapshot dev rename clean base-clean
+$M network show                         # mode, subnet, DHCP, every VM's address
+$M network set --mode nat|bridged[:en0] # for all VMs
+$M network set --subnet 172.16.5.0/24 --range 172.16.5.10-172.16.5.99 --lease 3600
+$M network reserve aa:bb:cc:dd:ee:ff 172.16.0.50 --name printer
+echo "$PASSWORD" | $M account dev set admin   # guest account macvm logs in with
 ```
+
+The app's sidebar has three roots sharing one detail pane: **Hardware**,
+**Network** and **Virtual Machines**. Virtual Machines is a tree: each VM
+holds its snapshots, and each snapshot holds the linked VMs made from it.
+Runs of three or more snapshots fold into one node. A VM node starts as a
+VM; a snapshot node offers Create VM. Both can be renamed and deleted. A
+VM's activity log is on its page and in its own window (Window › Activity
+Log).
 
 Snapshots are MacVM's own (qcow2 internal snapshots, an NVRAM copy and, for
 live ones, the saved machine state); no host filesystem feature is used.
+
+A linked clone is a separate machine on a snapshot: a new machine identifier
+(so a new serial number and platform UUID in the guest), a new MAC address
+and its own private address, and its guest's computer name is set to the
+clone's name (or `--hostname`) once its agent answers at the first boot. It
+has no disk copy: its disks are heads inside the base VM's qcow2 files that
+share every cluster it has not changed, and its snapshots are stored there
+too. A VM with linked clones cannot be deleted or moved while they exist;
+deleting a linked VM gives its data back. A live snapshot's memory state
+belongs to the source's hardware identity, so a linked VM boots afresh.
+
+### Network
+
+One setting for all VMs: **NAT** or **Bridged** (`network set --mode`).
+
+With NAT, every VM is on macvm's private network (default `172.16.0.0/24`;
+any RFC 1918 range can be set). The host is `.1`: it is the DHCP server, the
+router (NAT to the outside) and the DNS server. macvm's own DHCP server gives
+each VM a fixed address from the range, kept in its `vm.yaml`; reservations
+pin addresses for other MAC addresses, and unknown devices get free
+addresses from the range. VMs reach each other and the outside; nothing
+outside can reach them.
+
+With Bridged, every VM is on the chosen host interface's network. That needs
+Apple's `com.apple.vm.networking` entitlement in the build.
 
 ## The development interface
 
@@ -130,8 +183,12 @@ admin account whose password stays in `vm.yaml`.
 `macvm start` from the CLI starts the VM in debug mode: its window shows the
 guest live, but the guest ignores the person's keyboard and mouse and the
 app's controls are view-only, so a running script is not disturbed. Injected
-events still reach the guest. `macvm debug-mode NAME on|off` toggles it; the
-banner's "Take Control" button ends it from the window.
+events still reach the guest. `macvm debug-mode NAME on|off` toggles it.
+
+"Take Control" (in the window's banner or the VM's page) gives the person the
+keyboard, mouse and controls without ending debug mode: automation keeps
+running alongside. "Release Control" hands it back and the guest is view-only
+again; `macvm debug-mode NAME on` also takes control back.
 
 ### Inspecting a guest that has stopped responding
 
@@ -163,7 +220,7 @@ Do this only in a guest: it relaxes the system's code-signing checks.
 
 * **App socket** (`<library>/.macvm-app.sock`): library-level commands. The CLI
   uses it whenever the app is running; `start` and `install` launch the app first.
-* **Per-VM socket** (`<vm>/control.sock`): status, stop, live snapshot,
+* **Per-VM socket** (`<vm>/control.sock`): status, stop, pause, resume, suspend, live snapshot,
   screenshot, input, scripts, mount, exec. Every action appears in the VM's
   Activity log in the app.
 * **Guest agent**: virtio-vsock port 7219.
@@ -178,7 +235,9 @@ All three speak newline-delimited JSON, one request per connection
   MacVM serves its qcow2 disks through a private Unix-socket NBD server that
   runs as threads in the VM's own process.
 * qcow2 engine (`Sources/macvm/Core/QCOW2.swift`): v2/v3, 16-bit refcounts,
-  copy-on-write, discard/zero, internal snapshots, consistency check. Metadata
+  copy-on-write, discard/zero, internal snapshots, consistency check, in-place
+  compaction (zero clusters freed, free clusters punched out, tail truncated;
+  snapshots kept). Metadata
   is written through, so a crash can only leak clusters. Not supported:
   backing files, encryption, compressed clusters.
 * Input is delivered to the VM view as key and mouse events with explicit
@@ -186,6 +245,9 @@ All three speak newline-delimited JSON, one request per connection
 * Screenshots capture the app's own window (no Screen Recording permission);
   text recognition uses the Vision framework.
 * Disk snapshots need the VM stopped; a live snapshot pauses, saves and resumes.
+* Suspend saves the machine state in `<vm>/suspended/` with the shares it ran
+  with; until it is resumed or discarded, changes that would break the restore
+  (hardware, disks, snapshot restore) are refused.
 
 ## Tests
 
@@ -193,4 +255,12 @@ All three speak newline-delimited JSON, one request per connection
 swift test --scratch-path build/swiftpm          # YAML library
 $M debug qcow2 selftest /tmp/q --rounds 600      # random I/O and snapshots against a shadow copy
 $M debug qcow2 check FILE
+MACVM=$M BASE=dev SNAP=clean Tests/product/macvm-tests.sh [--offline]
 ```
+
+`Tests/product/macvm-tests.sh` tests the product through the CLI: linked
+clones (and clones of clones), rename, delete rules, snapshot rename and
+delete, network settings, reservations and the global mode, guest accounts;
+and, booting linked clones of `BASE`: DHCP, NAT and computer name, two VMs on
+the private network, pause/resume and suspend/resume timing, live snapshots,
+concurrent writes into the shared image, and the image check afterwards.

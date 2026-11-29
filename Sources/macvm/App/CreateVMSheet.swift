@@ -7,9 +7,9 @@ struct CreateVMSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var name = "test"
-    @State private var cpus = 4
-    @State private var memoryGB = 8
-    @State private var diskGB = 80
+    @State private var cpus = AppDefaults.cpus
+    @State private var memoryGB = AppDefaults.memoryGB
+    @State private var diskGB = AppDefaults.diskGB
     @State private var ipsw: URL?
     @State private var error: String?
 
@@ -25,9 +25,6 @@ struct CreateVMSheet: View {
                     Stepper("CPUs: \(cpus)", value: $cpus, in: 2...max(2, maxCPUs))
                     Stepper("Memory: \(memoryGB) GB", value: $memoryGB, in: 4...max(4, maxMemoryGB))
                     Stepper("Disk: \(diskGB) GB", value: $diskGB, in: 40...2000, step: 10)
-                } footer: {
-                    Text("disk0.qcow2 grows as the guest writes; it starts at a few hundred KB.")
-                        .foregroundStyle(.secondary)
                 }
                 Section("macOS") {
                     HStack {
@@ -84,6 +81,11 @@ struct CreateVMSheet: View {
         options.memoryGB = UInt64(memoryGB)
         options.diskGB = UInt64(diskGB)
         options.ipsw = ipsw
+        if let (w, h) = AppDefaults.displaySize(AppDefaults.display) {
+            options.displayWidth = w
+            options.displayHeight = h
+        }
+        options.network = PrivateNetworkConfig.load().newVMNetwork(dns: AppDefaults.dns.isEmpty ? nil : AppDefaults.dns)
         do {
             try FileManager.default.createDirectory(at: Library.root, withIntermediateDirectories: true)
             try library.create(name: name, options: options)

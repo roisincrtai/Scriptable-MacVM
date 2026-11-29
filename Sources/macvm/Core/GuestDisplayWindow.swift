@@ -115,9 +115,13 @@ final class GuestDisplayWindow: NSObject, NSWindowDelegate {
     private let banner = NSVisualEffectView()
     private let bannerLabel = NSTextField(labelWithString: "")
     private let bannerButton = NSButton(title: "Take Control", target: nil, action: nil)
+    private let bannerIcon = NSImageView()
 
-    /// The human asked to leave debug mode (after confirming).
+    /// The human asked for control (after confirming); debug mode stays on.
     var onTakeControl: (() -> Void)?
+    /// The human gives control back to automation.
+    var onReleaseControl: (() -> Void)?
+    private var humanHasControl = false
     /// Return false to keep the window open (e.g. to ask the guest to stop instead).
     var shouldClose: (() -> Bool)?
     var onClose: (() -> Void)?
@@ -141,8 +145,7 @@ final class GuestDisplayWindow: NSObject, NSWindowDelegate {
         bannerButton.controlSize = .small
         bannerButton.target = self
         bannerButton.action = #selector(takeControl)
-        let row = NSStackView(views: [NSImageView(image: NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil) ?? NSImage()),
-                                      bannerLabel, NSView(), bannerButton])
+        let row = NSStackView(views: [bannerIcon, bannerLabel, NSView(), bannerButton])
         row.orientation = .horizontal
         row.spacing = 8
         row.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
@@ -194,14 +197,40 @@ final class GuestDisplayWindow: NSObject, NSWindowDelegate {
         banner.isHidden = !locked
         bannerLabel.stringValue = message
         bannerButton.isHidden = !allowTakeControl
+        bannerButton.title = "Take Control"
+        humanHasControl = false
+        bannerIcon.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)
+        setTitleSuffix(locked ? "view only" : nil)
+    }
+
+    /// Debug-mode banner for `name`.  Locked until the human takes control;
+    /// after that the banner stays, so it is clear automation is still active.
+    func setDebug(_ debug: Bool, humanControl: Bool, name: String) {
+        guard debug else { return setLocked(false, message: "") }
+        if humanControl {
+            view.locked = false
+            banner.isHidden = false
+            bannerLabel.stringValue = "Debug mode: you have control of \(name). Release control to hand it back to automation."
+            bannerButton.isHidden = onReleaseControl == nil
+            bannerButton.title = "Release Control"
+            humanHasControl = true
+            bannerIcon.image = NSImage(systemSymbolName: "hand.raised.fill", accessibilityDescription: nil)
+            setTitleSuffix("debug mode")
+        } else {
+            setLocked(true, message: "Debug mode: automation is controlling \(name). View only.")
+        }
+    }
+
+    private func setTitleSuffix(_ suffix: String?) {
         let base = window.title.components(separatedBy: " — ").first ?? window.title
-        window.title = locked ? "\(base) — view only" : base
+        window.title = suffix.map { "\(base) — \($0)" } ?? base
     }
 
     @objc private func takeControl() {
+        if humanHasControl { onReleaseControl?(); return }
         let alert = NSAlert()
         alert.messageText = "Take control from automation?"
-        alert.informativeText = "Debug mode ends: your keyboard and mouse reach the guest again and the app's controls unlock. Automation may be in the middle of something."
+        alert.informativeText = "Your keyboard and mouse reach the guest and the app's controls unlock. Debug mode stays on: automation keeps running and may be in the middle of something."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Take Control")
         alert.beginSheetModal(for: window) { response in

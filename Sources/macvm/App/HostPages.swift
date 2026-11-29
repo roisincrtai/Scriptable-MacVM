@@ -1,0 +1,251 @@
+import AppKit
+import SwiftUI
+import Virtualization
+
+/// Sidebar root "Hardware": the host and the defaults for new VMs.
+struct HardwareView: View {
+    @EnvironmentObject private var library: LibraryModel
+    @State private var cpus = AppDefaults.cpus
+    @State private var memoryGB = AppDefaults.memoryGB
+    @State private var diskGB = AppDefaults.diskGB
+    @State private var display = AppDefaults.display
+
+    private var maxCPUs: Int { min(VZVirtualMachineConfiguration.maximumAllowedCPUCount, ProcessInfo.processInfo.processorCount) }
+    private var maxMemoryGB: Int {
+        Int(min(VZVirtualMachineConfiguration.maximumAllowedMemorySize, ProcessInfo.processInfo.physicalMemory) >> 30)
+    }
+
+    var body: some View {
+        Form {
+            Section("This Mac") {
+                LabeledContent("Chip", value: hostChip())
+                LabeledContent("CPU cores", value: "\(ProcessInfo.processInfo.processorCount)")
+                LabeledContent("Memory", value: formatBytes(ProcessInfo.processInfo.physicalMemory))
+                LabeledContent("macOS", value: ProcessInfo.processInfo.operatingSystemVersionString)
+                LabeledContent("VMs running", value: "\(library.runningCount) of \(library.controllers.count)")
+            }
+            Section {
+                LabeledContent("Folder") {
+                    HStack {
+                        Text(Library.root.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        Button("Show") { NSWorkspace.shared.activateFileViewerSelecting([Library.root]) }
+                    }
+                }
+                LabeledContent("Disk space used", value: formatBytes(library.controllers.compactMap { $0.bundle.diskAllocatedBytes }.reduce(0, +)))
+            } header: {
+                Text("Virtual machine library")
+            }
+            Section {
+                Stepper("CPUs: \(cpus)", value: $cpus, in: 2...max(2, maxCPUs))
+                    .onChange(of: cpus) { AppDefaults.cpus = cpus }
+                Stepper("Memory: \(memoryGB) GB", value: $memoryGB, in: 4...max(4, maxMemoryGB))
+                    .onChange(of: memoryGB) { AppDefaults.memoryGB = memoryGB }
+                Stepper("Disk: \(diskGB) GB", value: $diskGB, in: 40...2000, step: 10)
+                    .onChange(of: diskGB) { AppDefaults.diskGB = diskGB }
+                Picker("Display", selection: $display) {
+                    ForEach(AppDefaults.displayPresets, id: \.self) { Text($0.replacingOccurrences(of: "x", with: " × ") + " px").tag($0) }
+                }
+                .onChange(of: display) { AppDefaults.display = display }
+            } header: {
+                Text("New virtual machines")
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Hardware")
+    }
+
+    private func hostChip() -> String {
+        var size = 0
+        sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
+        var buf = [CChar](repeating: 0, count: max(1, size))
+        sysctlbyname("machdep.cpu.brand_string", &buf, &size, nil, 0)
+        return String(cString: buf)
+    }
+}
+
+/// Sidebar root "Network": the NAT network, DHCP leases, bridging and the
+/// DNS default for new VMs.
+struct NetworkView: View {
+    @EnvironmentObject private var library: LibraryModel
+    @State private var subnet = ""
+    @State private var rangeStart = ""
+    @State private var rangeEnd = ""
+    @State private var lease = 86_400
+    @State private var dhcpDNS = ""
+    @State private var message: String?
+    @State private var messageIsError = false
+    @State private var rows: [PrivateNetwork.Allocation] = []
+    @State private var loaded = PrivateNetworkConfig.load()
+    @State private var newMAC = ""
+    @State private var newIP = ""
+    @State private var newName = ""
+    @State private var dnsText = AppDefaults.dns.joined(separator: ", ")
+    @State private var dnsError: String?
+    private let bridges = bridgeableInterfaces()
+    private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Mode", selection: Binding(get: { loaded.mode }, set: { mode in
+                    var c = PrivateNetworkConfig.load()
+                    c.mode = mode
+                    if mode == "bridged" && c.bridgeInterface == nil { c.bridgeInterface = bridges.first?.id }
+                    act { try library.applyNetwork(c) }
+                    loaded = PrivateNetworkConfig.load()
+                })) {
+                    Text("NAT").tag("nat")
+                    Text("Bridged").tag("bridged")
+                }
+                .pickerStyle(.segmented)
+                if loaded.mode == "bridged" {
+                    Picker("Interface", selection: Binding(get: { loaded.bridgeInterface ?? bridges.first?.id ?? "" }, set: { id in
+                        var c = PrivateNetworkConfig.load()
+                        c.bridgeInterface = id
+                        act { try library.applyNetwork(c) }
+                        loaded = PrivateNetworkConfig.load()
+                    })) {
+                        ForEach(bridges, id: \.id) { Text("\($0.name) (\($0.id))").tag($0.id) }
+                    }
+                }
+            } header: {
+                Text("Network")
+            }
+            if loaded.mode == "nat" {
+            Section {
+                TextField("Subnet", text: $subnet)
+                LabeledContent("Host address", value: "\(loaded.hostAddress ?? "—")  (DHCP server, router, DNS)")
+            } header: {
+                Text("Private NAT network")
+            }
+            Section {
+                TextField("Range start", text: $rangeStart)
+                TextField("Range end", text: $rangeEnd)
+                Stepper("Lease time: \(formatLease(lease))", value: $lease, in: 300...604_800, step: lease < 3600 ? 300 : 3600)
+                TextField("DNS servers", text: $dhcpDNS)
+                HStack {
+                    if let message {
+                        Text(message).font(.caption).foregroundStyle(messageIsError ? .red : .secondary)
+                    }
+                    Spacer()
+                    Button("Revert") { load() }
+                    Button("Apply") { apply() }.keyboardShortcut(.defaultAction)
+                }
+            } header: {
+                Text("DHCP server")
+            }
+            Section {
+                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
+                    GridRow {
+                        Text("Name").bold(); Text("MAC").bold(); Text("Address").bold(); Text("Kind").bold(); Text("Status").bold(); Text("")
+                    }
+                    Divider().gridCellUnsizedAxes(.horizontal)
+                    ForEach(rows) { row in
+                        GridRow {
+                            Text(row.name.isEmpty ? "—" : row.name)
+                            Text(row.mac).font(.system(.body, design: .monospaced))
+                            Text(row.ip ?? "—").font(.system(.body, design: .monospaced))
+                            Text(row.kind).foregroundStyle(.secondary)
+                            Text(status(row)).foregroundStyle(.secondary)
+                            if row.kind == "reservation" {
+                                Button {
+                                    act { try PrivateNetwork.unreserve(mac: row.mac) }
+                                } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
+                                .help("Remove this reservation")
+                            } else if row.kind == "dynamic" {
+                                Button("Reserve") { newMAC = row.mac; newIP = row.ip ?? "" }
+                                    .buttonStyle(.borderless)
+                            } else {
+                                Text("")
+                            }
+                        }
+                        .textSelection(.enabled)
+                    }
+                }
+                if rows.isEmpty { Text("No VMs").foregroundStyle(.secondary) }
+                HStack {
+                    TextField("MAC", text: $newMAC, prompt: Text("aa:bb:cc:dd:ee:ff")).frame(maxWidth: 170)
+                    TextField("Address", text: $newIP, prompt: Text(loaded.rangeStart ?? "")).frame(maxWidth: 130)
+                    TextField("Name", text: $newName).frame(maxWidth: 140)
+                    Button("Add Reservation") {
+                        act { try PrivateNetwork.reserve(mac: newMAC.trimmingCharacters(in: .whitespaces),
+                                                          ip: newIP.trimmingCharacters(in: .whitespaces),
+                                                          name: newName.isEmpty ? nil : newName) }
+                        newMAC = ""; newIP = ""; newName = ""
+                    }
+                    .disabled(newMAC.isEmpty || newIP.isEmpty)
+                }
+            } header: {
+                Text("Addresses and reservations")
+            }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Network")
+        .onAppear { load() }
+        .onReceive(timer) { _ in rows = PrivateNetwork.allocations() }
+    }
+
+    private func load() {
+        PrivateNetwork.ensureAllAddresses()
+        let c = PrivateNetworkConfig.load()
+        loaded = c
+        subnet = c.subnet
+        rangeStart = c.rangeStart ?? ""
+        rangeEnd = c.rangeEnd ?? ""
+        lease = c.leaseSeconds
+        dhcpDNS = (c.dns ?? []).joined(separator: ", ")
+        rows = PrivateNetwork.allocations()
+        message = nil
+    }
+
+    private func apply() {
+        var c = PrivateNetworkConfig(subnet: loaded.subnet)
+        c.rangeStart = rangeStart.isEmpty ? nil : rangeStart.trimmingCharacters(in: .whitespaces)
+        c.rangeEnd = rangeEnd.isEmpty ? nil : rangeEnd.trimmingCharacters(in: .whitespaces)
+        c.leaseSeconds = lease
+        let servers = dhcpDNS.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        c.dns = servers.isEmpty ? nil : servers
+        let newSubnet = subnet.trimmingCharacters(in: .whitespaces)
+        if newSubnet != loaded.subnet { c = c.movedTo(subnet: newSubnet) }
+        do {
+            message = try library.applyNetwork(c)
+            messageIsError = false
+            PrivateNetwork.ensureAllAddresses()
+            let fresh = PrivateNetworkConfig.load()
+            loaded = fresh
+            subnet = fresh.subnet; rangeStart = fresh.rangeStart ?? ""; rangeEnd = fresh.rangeEnd ?? ""
+            dhcpDNS = (fresh.dns ?? []).joined(separator: ", ")
+            rows = PrivateNetwork.allocations()
+        } catch {
+            message = "\(error)"
+            messageIsError = true
+        }
+    }
+
+    private func status(_ row: PrivateNetwork.Allocation) -> String {
+        if row.kind == "bridged" { return "not on this network" }
+        if let t = row.leased { return "leased " + t.formatted(date: .omitted, time: .standard) }
+        return "not leased yet"
+    }
+
+    private func act(_ body: () throws -> String) {
+        do { message = try body(); messageIsError = false } catch { message = "\(error)"; messageIsError = true }
+        rows = PrivateNetwork.allocations()
+    }
+
+    private func formatLease(_ s: Int) -> String {
+        s % 86_400 == 0 ? "\(s / 86_400) d" : s % 3600 == 0 ? "\(s / 3600) h" : "\(s / 60) min"
+    }
+
+    private func saveDNS() {
+        let servers = dnsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if let bad = servers.first(where: { !VMOps.isIPAddress($0) }) {
+            dnsError = "\(bad) is not an IP address"
+            return
+        }
+        dnsError = nil
+        AppDefaults.dns = servers
+    }
+}

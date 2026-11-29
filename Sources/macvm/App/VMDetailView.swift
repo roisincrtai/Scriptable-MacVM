@@ -4,24 +4,41 @@ import Virtualization
 
 struct VMDetailView: View {
     @EnvironmentObject private var library: LibraryModel
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var controller: VMController
 
     @State private var showSnapshotSheet = false
     @State private var confirmRestore: SnapshotMeta?
     @State private var confirmDelete: SnapshotMeta?
-    @State private var confirmTrash = false
     @State private var confirmTakeControl = false
+    @State private var confirmDiscard = false
+    @State private var confirmCompact = false
+    @State private var customDisplay = false
+    @State private var customWidth = 1920
+    @State private var customHeight = 1200
+    @State private var dnsText = ""
+    @State private var ipText = ""
+    @State private var networkError: String?
 
     var body: some View {
         Form {
-            if controller.debugMode {
+            if controller.debugMode && controller.humanControl {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Debug mode — you have control").font(.headline)
+                        }
+                        Spacer()
+                        Button("Release Control") { controller.releaseControl() }
+                    }
+                }
+            } else if controller.debugMode {
                 Section {
                     HStack(spacing: 10) {
                         Image(systemName: "lock.fill").foregroundStyle(.orange)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Debug mode — automation is in control").font(.headline)
-                            Text("You can watch the guest and this page update; keyboard, mouse and these controls are locked.")
-                                .font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button("Take Control…") { confirmTakeControl = true }
@@ -38,22 +55,24 @@ struct VMDetailView: View {
             }
             if controller.installed {
                 automationSection
-                activitySection
+                accountSection
                 hardwareSection
+                networkSection
                 disksSection
                 sharesSection
                 snapshotsSection
-                driverSection
-            } else if !controller.activity.isEmpty {
-                activitySection
             }
             }
-            .disabled(controller.debugMode)
+            .disabled(controller.inputLocked)
+            // Readable (and scrollable) in debug mode too.
+            activitySection
             Section {
                 HStack {
                     Button("Show in Finder") { controller.revealInFinder() }
                     Spacer()
-                    Button("Move to Trash…", role: .destructive) { confirmTrash = true }
+                    Button("Rename…") { library.action = .renameVM(controller) }
+                        .disabled(controller.isRunningHere || controller.isInstalling || controller.isBusyElsewhere)
+                    Button("Delete…", role: .destructive) { library.action = .deleteVM(controller) }
                         .disabled(controller.isRunningHere || controller.isInstalling || controller.isBusyElsewhere)
                 }
             }
@@ -76,14 +95,41 @@ struct VMDetailView: View {
             Text("This cannot be undone.")
         }
         .confirmationDialog("Take control from automation?", isPresented: $confirmTakeControl) {
-            Button("Take Control", role: .destructive) { controller.setDebugMode(false) }
+            Button("Take Control", role: .destructive) { controller.takeControl() }
         } message: {
-            Text("Debug mode ends: your keyboard and mouse reach the guest again and these controls unlock. Automation may be in the middle of something.")
+            Text("Your keyboard and mouse reach the guest and these controls unlock. Debug mode stays on: automation keeps running and may be in the middle of something.")
         }
-        .confirmationDialog("Move \"\(controller.name)\" to the Trash?", isPresented: $confirmTrash) {
-            Button("Move to Trash", role: .destructive) { library.remove(controller) }
+        .confirmationDialog("Discard the saved state of \"\(controller.name)\"?", isPresented: $confirmDiscard) {
+            Button("Discard", role: .destructive) { try? controller.discardSuspended() }
         } message: {
-            Text("The whole VM folder, including its disk and snapshots, goes to the Trash.")
+            Text("The next start boots the guest afresh. Anything it had not saved to disk is lost, as after a power cut.")
+        }
+        .confirmationDialog("Compact the disks of \"\(controller.name)\"?", isPresented: $confirmCompact) {
+            Button("Compact") { controller.compact() }
+        } message: {
+            Text("Gives back host space taken by zeroed and freed blocks. The guest's data and snapshots are unchanged. This reads every used block and can take a few minutes.")
+        }
+        .sheet(isPresented: $customDisplay) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Display size").font(.headline)
+                HStack {
+                    TextField("Width", value: $customWidth, format: .number.grouping(.never)).frame(width: 90)
+                    Text("×")
+                    TextField("Height", value: $customHeight, format: .number.grouping(.never)).frame(width: 90)
+                    Text("pixels")
+                }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { customDisplay = false }.keyboardShortcut(.cancelAction)
+                    Button("Set") {
+                        do { try controller.setDisplay(width: customWidth, height: customHeight); customDisplay = false }
+                        catch { controller.note("\(error)", error: true); customDisplay = false }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!(640...8192).contains(customWidth) || !(480...8192).contains(customHeight))
+                }
+            }
+            .padding(20)
         }
     }
 
@@ -98,6 +144,15 @@ struct VMDetailView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(controller.name).font(.title2.bold())
                     Text(controller.statusLine).foregroundStyle(.secondary)
+                    if let link = controller.settings?.linked {
+                        Button("Linked VM on \(link.parent) › \(link.snapshot)") {
+                            if let parent = library.controller(named: link.parent) {
+                                library.selection = LibraryModel.snapshotTag(parent, link.snapshot)
+                            }
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
                 }
                 Spacer()
                 controls
@@ -110,9 +165,22 @@ struct VMDetailView: View {
     private var controls: some View {
         if controller.isRunningHere {
             Button("Show Display") { controller.showDisplay() }
+            if controller.isPaused {
+                Button("Resume") { controller.resume() }
+            } else {
+                Button("Pause") { controller.pause() }
+                    .help("Freeze the guest in memory; Resume continues it")
+            }
+            Button("Suspend") { controller.suspend() }
+                .help("Save the guest's state to disk and stop; the next start resumes it")
+                .disabled(controller.liveSnapshotProblem != nil)
             Button("Shut Down") { controller.stop() }
             Button("Power Off", role: .destructive) { controller.stop(force: true) }
                 .help("Immediate power-off, like pulling the plug")
+        } else if controller.isSuspended {
+            Button("Resume") { start(recovery: false) }
+                .disabled(!controller.canStart)
+            Button("Discard Saved State…", role: .destructive) { confirmDiscard = true }
         } else if controller.isInstalling {
             Button("Cancel Install", role: .destructive) { controller.cancelInstall() }
         } else if controller.installed {
@@ -174,16 +242,10 @@ struct VMDetailView: View {
                     }
                 }
             }
-            CopyRow(label: "Run a command", text: "\"\(controller.cliPath)\" exec \(controller.name) -- sw_vers")
-            CopyRow(label: "Install agent (in guest, once)",
-                    text: "sudo \"/Volumes/My Shared Files/\(SharedFolder.toolsShareName)/install-agent.sh\"")
             LabeledContent("Control socket", value: controller.bundle.controlSocketURL.path)
                 .font(.caption)
         } header: {
             Text("Automation")
-        } footer: {
-            Text("Scripts and tools drive the running guest through the control socket — `exec`, `status`, `stop`, live `snapshot` — whether it was started here or with `macvm run`.")
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -191,35 +253,16 @@ struct VMDetailView: View {
 
     private var activitySection: some View {
         Section {
-            if controller.activity.isEmpty {
-                Text("Nothing yet. Actions from this window, the CLI and the control sockets appear here.")
-                    .foregroundStyle(.secondary)
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 3) {
-                            ForEach(controller.activity) { entry in
-                                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Text(entry.date.formatted(date: .omitted, time: .standard))
-                                        .foregroundStyle(.secondary)
-                                    Text(entry.text)
-                                        .foregroundStyle(entry.isError ? .red : .primary)
-                                        .textSelection(.enabled)
-                                }
-                                .font(.system(.caption, design: .monospaced))
-                                .id(entry.id)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(height: 160)
-                    .onChange(of: controller.activity.count) {
-                        if let last = controller.activity.last { proxy.scrollTo(last.id, anchor: .bottom) }
-                    }
-                }
-            }
+            ActivityLogView(controller: controller)
+                .frame(height: 160)
         } header: {
-            Text("Activity")
+            HStack {
+                Text("Activity")
+                Spacer()
+                Button("Open in Window") { openWindow(id: "activity", value: controller.id) }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            }
         }
     }
 
@@ -230,19 +273,61 @@ struct VMDetailView: View {
     private var disksSection: some View {
         Section {
             ForEach(Array((controller.settings?.diskSizes ?? []).enumerated()), id: \.offset) { index, bytes in
-                LabeledContent("disk\(index).qcow2", value: formatBytes(bytes) + (index == 0 ? " (boot)" : ""))
+                LabeledContent("disk\(index)", value: formatBytes(bytes) + (index == 0 ? " (boot)" : ""))
             }
-            LabeledContent("Host space used", value: formatBytes(controller.bundle.diskAllocatedBytes ?? 0))
+            if let link = controller.settings?.linked {
+                LabeledContent("Stored in", value: "\(link.storage)'s disk files (linked: no copy)")
+            } else {
+                LabeledContent("Host space used", value: formatBytes(controller.bundle.diskAllocatedBytes ?? 0))
+            }
             HStack {
                 Stepper("New disk: \(newDiskGB) GB", value: $newDiskGB, in: 1...2000, step: newDiskGB < 10 ? 1 : 10)
                 Button("Add Disk") { _ = try? controller.addDisk(gigabytes: newDiskGB) }
-                    .disabled(!controller.canEditHardware)
+                    .disabled(!controller.canEditHardware || controller.settings?.linked != nil)
+            }
+            HStack {
+                if let p = controller.compactProgress {
+                    ProgressView(value: p) { Text("Compacting…") }
+                } else {
+                    Text("Reclaim host space").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Compact Disks…") { confirmCompact = true }
+                        .disabled(controller.isRunningHere || controller.isInstalling || controller.isBusyElsewhere
+                                  || controller.settings?.linked != nil)
+                        .help(controller.isRunningHere ? "Stop the VM to compact its disks" : "Give back space taken by zeroed and freed blocks")
+                }
             }
         } header: {
             Text("Disks")
-        } footer: {
-            Text("qcow2 images in the VM folder, read and written by macvm's own qcow2 engine.")
-                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: Guest account
+
+    @State private var accountUser = ""
+    @State private var accountPassword = ""
+    @State private var accountMessage: String?
+
+    private var accountSection: some View {
+        Section {
+            TextField("User", text: $accountUser, prompt: Text("short name in the guest"))
+                .onAppear { accountUser = controller.settings?.guestAccount?.user ?? "" }
+            SecureField("Password", text: $accountPassword,
+                        prompt: Text(controller.settings?.guestAccount == nil ? "not set" : "unchanged"))
+            HStack {
+                if let accountMessage { Text(accountMessage).font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Button("Save") {
+                    do {
+                        try controller.setAccount(user: accountUser, password: accountPassword, fullName: nil)
+                        accountPassword = ""
+                        accountMessage = "saved"
+                    } catch { accountMessage = "\(error)" }
+                }
+                .disabled(accountUser.isEmpty || accountPassword.isEmpty)
+            }
+        } header: {
+            Text("Guest account")
         }
     }
 
@@ -263,21 +348,62 @@ struct VMDetailView: View {
                                        set: { v in _ = try? controller.setHardware(.init(memoryGB: v)) }),
                         in: 4...max(4, maxMem))
                     .disabled(!controller.canEditHardware)
-                Picker("Display", selection: Binding(get: { "\(s.displayWidth)x\(s.displayHeight)" }, set: { v in
-                    let parts = v.split(separator: "x").compactMap { Int($0) }
-                    if parts.count == 2 { _ = try? controller.setHardware(.init(displayWidth: parts[0], displayHeight: parts[1])) }
-                })) {
-                    ForEach(["1440x900", "1920x1200", "2560x1600", "\(s.displayWidth)x\(s.displayHeight)"].uniqued(), id: \.self) {
-                        Text($0 + " px").tag($0)
+                let current = "\(s.displayWidth)x\(s.displayHeight)"
+                Picker("Display", selection: Binding(get: { current }, set: { v in
+                    if v == "custom" {
+                        customWidth = s.displayWidth; customHeight = s.displayHeight; customDisplay = true
+                    } else if let (w, h) = AppDefaults.displaySize(v) {
+                        do { try controller.setDisplay(width: w, height: h) } catch { controller.note("\(error)", error: true) }
                     }
+                })) {
+                    ForEach((AppDefaults.displayPresets + [current]).uniqued(), id: \.self) {
+                        Text($0.replacingOccurrences(of: "x", with: " × ") + " px").tag($0)
+                    }
+                    Divider()
+                    Text("Custom…").tag("custom")
                 }
-                .disabled(!controller.canEditHardware)
-                LabeledContent("MAC address", value: s.macAddress)
-                if !controller.canEditHardware {
+                .disabled(controller.inputLocked || controller.isSuspended)
+                .help(controller.isRunningHere ? "Applies to the running guest at once" : "Applies at the next start")
+                if controller.isSuspended {
+                    Text("Suspended: resume it or discard the saved state to change hardware.").font(.caption).foregroundStyle(.secondary)
+                } else if !controller.canEditHardware {
                     Text("Stop the VM to change CPUs or memory.").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
+    }
+
+    // MARK: Network
+
+    private var networkSection: some View {
+        let net = controller.settings?.network ?? NetworkSettings()
+        let config = PrivateNetworkConfig.load()
+        return Section {
+            LabeledContent("Mode", value: config.mode == "bridged" ? "Bridged (\(config.bridgeInterface ?? ""))" : "NAT")
+            LabeledContent("MAC address", value: controller.settings?.macAddress ?? "")
+            if config.mode == "nat" {
+                HStack {
+                    TextField("Address", text: $ipText)
+                        .onAppear { ipText = net.ip ?? "" }
+                    Button("Set") {
+                        var n = net
+                        n.ip = ipText.trimmingCharacters(in: .whitespaces).isEmpty ? nil : ipText.trimmingCharacters(in: .whitespaces)
+                        apply(n)
+                    }
+                    .disabled(ipText == (net.ip ?? ""))
+                }
+                LabeledContent("Gateway", value: config.hostAddress ?? "")
+            } else if let ip = controller.ip {
+                LabeledContent("Address", value: ip)
+            }
+            if let networkError { Text(networkError).foregroundStyle(.red).font(.caption) }
+        } header: {
+            Text("Network")
+        }
+    }
+
+    private func apply(_ n: NetworkSettings) {
+        do { try controller.setNetwork(n); networkError = nil } catch { networkError = "\(error)" }
     }
 
     // MARK: Shares
@@ -311,9 +437,6 @@ struct VMDetailView: View {
             }
         } header: {
             Text("Shared folders")
-        } footer: {
-            Text("Mounted in the guest at /Volumes/My Shared Files/<name>. Changes apply at the next boot.")
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -372,55 +495,11 @@ struct VMDetailView: View {
             }
         } header: {
             Text("Snapshots")
-        } footer: {
-            Text("Disk snapshots are taken while the VM is stopped. Live snapshots pause a running guest and also save its memory, so Resume continues from that moment. Disk contents are qcow2 internal snapshots inside each disk file; macvm handles them itself.")
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    // MARK: Driver testing
-
-    private var driverSection: some View {
-        Section("Testing a DriverKit driver in this guest") {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("1. Start in macOS Recovery → Utilities → Terminal → `csrutil disable`, then restart.")
-                Text("2. In the guest: `sudo \"/Volumes/My Shared Files/\(SharedFolder.toolsShareName)/enable-driver-dev.sh\"`, then restart.")
-                Text("3. Sign the dext and app ad-hoc with their entitlements (no provisioning profile), share the build folder, and activate. Approve the extension once in the guest's System Settings.")
-                Text("No device registration in your developer account is needed; these relaxations stay inside this guest.")
-                    .foregroundStyle(.secondary)
-            }
-            .font(.callout)
-            .textSelection(.enabled)
         }
     }
 
     private func binding<T>(_ value: Binding<T?>) -> Binding<Bool> {
         Binding(get: { value.wrappedValue != nil }, set: { if !$0 { value.wrappedValue = nil } })
-    }
-}
-
-private struct CopyRow: View {
-    let label: String
-    let text: String
-
-    var body: some View {
-        LabeledContent(label) {
-            HStack {
-                Text(text)
-                    .font(.system(.caption, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                }
-                .buttonStyle(.borderless)
-                .help("Copy")
-            }
-        }
     }
 }
 

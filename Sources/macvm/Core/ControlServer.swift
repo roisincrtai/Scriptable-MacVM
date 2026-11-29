@@ -26,7 +26,7 @@ import Virtualization
 // Activity log shows what automation did.
 
 struct ControlRequest: Codable {
-    enum Command: String, Codable { case status, ping, stop, snapshot, screenshot, input, exec, debug, mount, unmount, run, stackshot, ioreg }
+    enum Command: String, Codable { case status, ping, stop, snapshot, screenshot, input, exec, debug, mount, unmount, run, stackshot, ioreg, pause, resume, suspend }
     var cmd: Command
     var exec: ExecRequest?
     var input: InputAction?
@@ -50,6 +50,8 @@ struct ControlStatus: Codable {
     var agentError: String?
     var display: String?
     var debugMode: Bool
+    /// In debug mode, the human has taken control (nil from older servers).
+    var humanControl: Bool?
     var liveSnapshots: Bool
     var liveSnapshotProblem: String?
     var snapshotInProgress: Bool
@@ -126,6 +128,30 @@ final class ControlServer {
                     return m
                 } ?? "no session"
                 try client.send(ControlReply(ok: true, message: message))
+            case .pause, .resume:
+                let pause = request.cmd == .pause
+                let error: Error?? = onMainAsync(timeout: 60) { s, done in
+                    let finish: (Error?) -> Void = { e in
+                        s.note(e.map { "\(pause ? "pause" : "resume") failed: \($0)" } ?? (pause ? "paused" : "resumed"), error: e != nil)
+                        done(e)
+                    }
+                    if pause { s.pause(completion: finish) } else { s.resume(completion: finish) }
+                }
+                switch error {
+                case .some(.none): try client.send(ControlReply(ok: true, message: pause ? "paused" : "resumed"))
+                case .some(.some(let e)): try client.send(ControlReply(ok: false, message: "\(e)"))
+                case .none: try client.send(ControlReply(ok: false, message: "timed out"))
+                }
+            case .suspend:
+                let result: Result<String, Error>? = onMainAsync(timeout: 600) { s, done in
+                    s.note("suspending…")
+                    s.suspend { r in done(r) }
+                }
+                switch result {
+                case .success(let m): try client.send(ControlReply(ok: true, message: m))
+                case .failure(let e): try client.send(ControlReply(ok: false, message: "\(e)"))
+                case .none: try client.send(ControlReply(ok: false, message: "timed out"))
+                }
             case .snapshot:
                 try client.send(liveSnapshot(name: request.name ?? "", force: request.force ?? false))
             case .screenshot:
@@ -159,6 +185,7 @@ final class ControlServer {
                 let on = request.enabled ?? true
                 let message: String = onMain { s -> String in
                     s.debugMode = on
+                    if on { s.humanControl = false }     // automation takes control back
                     let m = on ? "debug mode on: display and controls are view-only" : "debug mode off: human control restored"
                     s.note(m)
                     return m
@@ -219,6 +246,7 @@ final class ControlServer {
                                  pid: getpid(), uptimeSeconds: Int(Date().timeIntervalSince(s.startedAt)),
                                  ip: s.guestIP, agent: nil, agentError: nil, display: display,
                                  debugMode: s.debugMode,
+                                 humanControl: s.humanControl,
                                  liveSnapshots: s.liveSnapshotProblem == nil,
                                  liveSnapshotProblem: s.liveSnapshotProblem,
                                  snapshotInProgress: s.snapshotInProgress,

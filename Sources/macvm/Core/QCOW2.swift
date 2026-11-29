@@ -40,6 +40,7 @@ final class QCOW2Image {
     let clusterBits: UInt32
     let version: UInt32
     var clusterSize: Int { 1 << Int(clusterBits) }
+    private var cf: UInt64 { copiedFlags ? QCOW2Image.copiedFlag : 0 }
     private(set) var snapshots: [Snapshot] = []
 
     private let fd: Int32
@@ -48,7 +49,13 @@ final class QCOW2Image {
     private let refsPerBlock: Int
     private let headerLength: UInt32
     private var l1: [UInt64]
-    private let l1Offset: UInt64
+    private var l1Offset: UInt64
+    /// false while a linked clone's head is being worked on: COPIED flags
+    /// belong to the active tree only (refcounts decide what is shared).
+    private var copiedFlags = true
+    private var headL1Cache: [String: [UInt64]] = [:]
+    /// Cross-process lock on the image file, held by DiskRegistry's instance.
+    var registryLockFD: Int32 = -1
     private let refTableOffset: UInt64
     private var refTable: [UInt64]
     private var refBlocks: [Int: [UInt16]] = [:]
@@ -221,20 +228,25 @@ final class QCOW2Image {
 
     deinit {
         close(fd)
+        if registryLockFD >= 0 { close(registryLockFD) }
     }
 
     // MARK: Public I/O
 
-    func read(offset: UInt64, length: Int) throws -> Data {
+    func read(offset: UInt64, length: Int, head: String? = nil) throws -> Data {
         var out = Data(count: length)
         try out.withUnsafeMutableBytes { raw in
-            try read(into: raw.baseAddress!, offset: offset, length: length)
+            try read(into: raw.baseAddress!, offset: offset, length: length, head: head)
         }
         return out
     }
 
-    func read(into buffer: UnsafeMutableRawPointer, offset: UInt64, length: Int) throws {
+    func read(into buffer: UnsafeMutableRawPointer, offset: UInt64, length: Int, head: String? = nil) throws {
         lock.lock(); defer { lock.unlock() }
+        try withHead(head) { try readLocked(into: buffer, offset: offset, length: length) }
+    }
+
+    private func readLocked(into buffer: UnsafeMutableRawPointer, offset: UInt64, length: Int) throws {
         try checkRange(offset, length)
         var done = 0
         while done < length {
@@ -252,15 +264,19 @@ final class QCOW2Image {
         }
     }
 
-    func write(_ data: Data, offset: UInt64) throws {
+    func write(_ data: Data, offset: UInt64, head: String? = nil) throws {
         try data.withUnsafeBytes { raw in
-            try write(from: raw.baseAddress!, offset: offset, length: raw.count)
+            try write(from: raw.baseAddress!, offset: offset, length: raw.count, head: head)
         }
     }
 
-    func write(from buffer: UnsafeRawPointer, offset: UInt64, length: Int) throws {
+    func write(from buffer: UnsafeRawPointer, offset: UInt64, length: Int, head: String? = nil) throws {
         lock.lock(); defer { lock.unlock() }
         guard !readOnly else { throw MacVMError("image is read-only") }
+        try withHead(head) { try writeLocked(from: buffer, offset: offset, length: length) }
+    }
+
+    private func writeLocked(from buffer: UnsafeRawPointer, offset: UInt64, length: Int) throws {
         try checkRange(offset, length)
         var done = 0
         while done < length {
@@ -275,9 +291,13 @@ final class QCOW2Image {
     /// Deallocates whole clusters in the range (they read back as zeros).
     /// Partial clusters at the edges are zero-filled when `zeroPartial`
     /// (WRITE_ZEROES) and left alone otherwise (TRIM is advisory).
-    func discard(offset: UInt64, length: UInt64, zeroPartial: Bool) throws {
+    func discard(offset: UInt64, length: UInt64, zeroPartial: Bool, head: String? = nil) throws {
         lock.lock(); defer { lock.unlock() }
         guard !readOnly else { throw MacVMError("image is read-only") }
+        try withHead(head) { try discardLocked(offset: offset, length: length, zeroPartial: zeroPartial) }
+    }
+
+    private func discardLocked(offset: UInt64, length: UInt64, zeroPartial: Bool) throws {
         try checkRange(offset, Int(clamping: length))
         let cs = UInt64(clusterSize)
         var pos = offset
@@ -306,33 +326,119 @@ final class QCOW2Image {
 
     // MARK: Snapshots
 
-    func createSnapshot(name: String) throws {
+    /// Snapshot `name` of the active tree, or of linked-clone head `head`.
+    func createSnapshot(name: String, head: String? = nil) throws {
         lock.lock(); defer { lock.unlock() }
         guard !readOnly else { throw MacVMError("image is read-only") }
+        let tree = try head.map { try headL1($0) } ?? l1
+        try addTreeEntry(name: name, copying: tree)
+    }
+
+    /// Records a new snapshot-table entry `name` whose L1 is a copy of
+    /// `tree`, which gains an owner.  Lock held.
+    private func addTreeEntry(name: String, copying tree: [UInt64]) throws {
         guard !name.isEmpty, name.utf8.count < 0xFFFF else { throw MacVMError("invalid snapshot name") }
         guard !snapshots.contains(where: { $0.name == name }) else {
             throw MacVMError("snapshot \"\(name)\" already exists in \(url.lastPathComponent)")
         }
-        // 1. The active tree gains a second owner: +1 on every L2 table and data cluster.
-        try adjustTree(l1, by: +1)
-        // 2. Nothing is exclusively owned any more: clear COPIED everywhere.
+        // 1. The tree gains a second owner: +1 on every L2 table and data cluster.
+        try adjustTree(tree, by: +1)
+        // 2. What the active tree owned alone may be shared now: fix COPIED.
         try rewriteActiveFlags()
-        // 3. Copy the L1 table.
-        let l1Bytes = l1.count * 8
-        let l1Clusters = max(1, (l1Bytes + clusterSize - 1) / clusterSize)
-        let snapL1 = try allocateRun(l1Clusters)
+        // 3. Copy the L1 table (padded to the full disk).
+        var copy = tree.map { $0 & ~QCOW2Image.copiedFlag }
+        if copy.count < l1.count { copy += [UInt64](repeating: 0, count: l1.count - copy.count) }
+        let l1Clusters = max(1, (copy.count * 8 + clusterSize - 1) / clusterSize)
+        let newL1 = try allocateRun(l1Clusters)
         var l1Data = Data(count: l1Clusters * clusterSize)
-        for (i, e) in l1.enumerated() { l1Data.putBE64(e & ~QCOW2Image.copiedFlag, at: i * 8) }
-        try QCOW2Image.pwriteAll(fd, l1Data, at: snapL1)
+        for (i, e) in copy.enumerated() { l1Data.putBE64(e, at: i * 8) }
+        try QCOW2Image.pwriteAll(fd, l1Data, at: newL1)
         // 4. Record it.
         let nextID = (snapshots.compactMap { Int($0.id) }.max() ?? 0) + 1
-        snapshots.append(Snapshot(id: String(nextID), name: name, l1Offset: snapL1, l1Size: UInt32(l1.count),
+        snapshots.append(Snapshot(id: String(nextID), name: name, l1Offset: newL1, l1Size: UInt32(copy.count),
                                   date: Date(), vmClockNs: 0, vmStateSize: 0, diskSize: size))
         try writeSnapshotTable()
     }
 
-    /// Makes the active disk identical to the snapshot.  The snapshot stays.
-    func revert(to name: String) throws {
+    // MARK: Linked-clone heads
+    //
+    // A linked clone writes into its base VM's image: its disk is a "head",
+    // a second writable tree stored as a snapshot-table entry (so other
+    // qcow2 tools see a consistent image) whose L1 table is updated in
+    // place.  Heads share clusters with snapshots and with each other by
+    // refcount, exactly like the active tree.
+
+    /// New head `head` starting as a copy of snapshot `snapshot`.
+    func createHead(_ head: String, from snapshot: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard !readOnly else { throw MacVMError("image is read-only") }
+        guard let snap = snapshots.first(where: { $0.name == snapshot }) else {
+            throw MacVMError("no snapshot \"\(snapshot)\" in \(url.lastPathComponent)")
+        }
+        guard snap.diskSize == size else { throw MacVMError("snapshot \"\(snapshot)\" was taken at a different disk size") }
+        try addTreeEntry(name: head, copying: try readL1(at: snap.l1Offset, count: Int(snap.l1Size)))
+    }
+
+    /// Renames a snapshot-table entry.
+    func renameEntry(_ old: String, to new: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard !readOnly else { throw MacVMError("image is read-only") }
+        guard let i = snapshots.firstIndex(where: { $0.name == old }) else {
+            throw MacVMError("no snapshot \"\(old)\" in \(url.lastPathComponent)")
+        }
+        guard !snapshots.contains(where: { $0.name == new }) else {
+            throw MacVMError("snapshot \"\(new)\" already exists in \(url.lastPathComponent)")
+        }
+        snapshots[i].name = new
+        try writeSnapshotTable()
+    }
+
+    func hasEntry(_ name: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return snapshots.contains { $0.name == name }
+    }
+
+    /// Names of all snapshot-table entries (snapshots and heads).
+    var entryNames: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return snapshots.map(\.name)
+    }
+
+    /// The head's current L1 table.  Lock held.
+    private func headL1(_ head: String) throws -> [UInt64] {
+        if let cached = headL1Cache[head] { return cached }
+        guard let entry = snapshots.first(where: { $0.name == head }) else {
+            throw MacVMError("no linked-clone disk \"\(head)\" in \(url.lastPathComponent)")
+        }
+        var tree = try readL1(at: entry.l1Offset, count: Int(entry.l1Size))
+        if tree.count < l1.count { tree += [UInt64](repeating: 0, count: l1.count - tree.count) }
+        headL1Cache[head] = tree
+        return tree
+    }
+
+    /// Runs `body` with the head's tree in place of the active one.  Lock held.
+    private func withHead<T>(_ head: String?, _ body: () throws -> T) throws -> T {
+        guard let head else { return try body() }
+        let tree = try headL1(head)
+        guard let entry = snapshots.first(where: { $0.name == head }), Int(entry.l1Size) == tree.count else {
+            throw MacVMError("linked-clone disk \"\(head)\" has a short L1 table")
+        }
+        let savedL1 = l1, savedOffset = l1Offset
+        l1 = tree
+        l1Offset = entry.l1Offset
+        copiedFlags = false
+        defer {
+            headL1Cache[head] = l1
+            l1 = savedL1
+            l1Offset = savedOffset
+            copiedFlags = true
+        }
+        return try body()
+    }
+
+    /// Makes the active disk (or head `head`) identical to the snapshot.
+    /// The snapshot stays.
+    func revert(to name: String, head: String? = nil) throws {
         lock.lock(); defer { lock.unlock() }
         guard !readOnly else { throw MacVMError("image is read-only") }
         guard let snap = snapshots.first(where: { $0.name == name }) else {
@@ -344,12 +450,14 @@ final class QCOW2Image {
         var newL1 = try readL1(at: snap.l1Offset, count: Int(snap.l1Size))
         newL1 += [UInt64](repeating: 0, count: l1.count - newL1.count)
         newL1 = newL1.map { $0 & ~QCOW2Image.copiedFlag }
-        try adjustTree(newL1, by: +1)        // now also owned by the active tree
-        try adjustTree(l1, by: -1)           // the old active tree lets go
-        l1 = newL1
-        var data = Data(count: l1.count * 8)
-        for (i, e) in l1.enumerated() { data.putBE64(e, at: i * 8) }
-        try QCOW2Image.pwriteAll(fd, data, at: l1Offset)
+        try adjustTree(newL1, by: +1)        // now also owned by this tree
+        try withHead(head) {
+            try adjustTree(l1, by: -1)       // the old tree lets go
+            l1 = newL1
+            var data = Data(count: l1.count * 8)
+            for (i, e) in l1.enumerated() { data.putBE64(e, at: i * 8) }
+            try QCOW2Image.pwriteAll(fd, data, at: l1Offset)
+        }
         try rewriteActiveFlags()
     }
 
@@ -360,7 +468,7 @@ final class QCOW2Image {
             throw MacVMError("no snapshot \"\(name)\" in \(url.lastPathComponent)")
         }
         let snap = snapshots[index]
-        let snapL1 = try readL1(at: snap.l1Offset, count: Int(snap.l1Size))
+        let snapL1 = try headL1Cache.removeValue(forKey: name) ?? readL1(at: snap.l1Offset, count: Int(snap.l1Size))
         snapshots.remove(at: index)
         try writeSnapshotTable()             // unlink first, then release its clusters
         try adjustTree(snapL1, by: -1)
@@ -379,6 +487,95 @@ final class QCOW2Image {
             used += UInt64(try refBlock(b).filter { $0 != 0 }.count)
         }
         return used * UInt64(clusterSize)
+    }
+
+    // MARK: Compaction
+
+    struct CompactResult {
+        var zeroClustersFreed = 0
+        var hostBytesBefore: UInt64 = 0
+        var hostBytesAfter: UInt64 = 0
+        var reclaimed: UInt64 { hostBytesBefore > hostBytesAfter ? hostBytesBefore - hostBytesAfter : 0 }
+    }
+
+    /// Gives host disk space back without changing what the guest, any
+    /// linked clone or any snapshot reads:
+    ///  1. data clusters only the active disk or one clone head uses that
+    ///     hold nothing but zeros are deallocated (they read back as zeros);
+    ///  2. every free cluster inside the file is punched out (F_PUNCHHOLE),
+    ///     so it stops occupying space;
+    ///  3. the file is truncated after the last cluster in use.
+    /// Runs under the image lock, so VMs using the image only wait.
+    func compact(progress: ((Double) -> Void)? = nil) throws -> CompactResult {
+        lock.lock(); defer { lock.unlock() }
+        guard !readOnly else { throw MacVMError("image is read-only") }
+        var result = CompactResult()
+        result.hostBytesBefore = hostBytes()
+        let cs = clusterSize
+        let zeros = UnsafeMutableRawPointer.allocate(byteCount: cs, alignment: 16)
+        let buf = UnsafeMutableRawPointer.allocate(byteCount: cs, alignment: 16)
+        defer { zeros.deallocate(); buf.deallocate() }
+        memset(zeros, 0, cs)
+
+        // 1. All-zero clusters the active disk, or a linked clone's head,
+        //    owns alone.
+        let heads = snapshots.map(\.name).filter { $0.hasPrefix("clone:") && !$0.contains("@") }
+        let trees: [String?] = [nil] + heads
+        for (t, head) in trees.enumerated() {
+            try withHead(head) {
+                for l1i in 0..<l1.count {
+                    progress?((Double(t) + Double(l1i) / Double(max(1, l1.count))) / Double(trees.count) * 0.9)
+                    let l2Off = l1[l1i] & QCOW2Image.offsetMask
+                    // Only tables this tree owns: deallocating in a shared table
+                    // would copy it, which costs space instead of freeing it.
+                    guard l2Off != 0, try refcount(Int(l2Off >> UInt64(clusterBits))) == 1 else { continue }
+                    let table = try l2Table(l2Off)
+                    for l2i in 0..<table.count {
+                        let e = table[l2i]
+                        guard e & QCOW2Image.compressedFlag == 0, e & QCOW2Image.zeroFlag == 0 else { continue }
+                        let host = e & QCOW2Image.offsetMask
+                        guard host != 0, try refcount(Int(host >> UInt64(clusterBits))) == 1 else { continue }
+                        try QCOW2Image.preadInto(fd, buf, count: cs, at: host)
+                        if memcmp(buf, zeros, cs) == 0 {
+                            try deallocate(l1i, l2i)
+                            result.zeroClustersFreed += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Punch out free clusters; 3. cut the tail.
+        let highest = highestAllocatedIndex()
+        var runStart = -1
+        func punch(_ from: Int, _ to: Int) throws {      // [from, to)
+            var hole = fpunchhole_t(fp_flags: 0, reserved: 0,
+                                    fp_offset: off_t(from) << off_t(clusterBits),
+                                    fp_length: off_t(to - from) << off_t(clusterBits))
+            if fcntl(fd, F_PUNCHHOLE, &hole) != 0 && errno != ENOTSUP {
+                throw MacVMError("punch hole in \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+            }
+        }
+        for i in 0...highest {
+            let free = try refcount(i) == 0
+            if free && runStart < 0 { runStart = i }
+            if !free && runStart >= 0 { try punch(runStart, i); runStart = -1 }
+        }
+        if runStart >= 0 { try punch(runStart, highest + 1) }
+        if ftruncate(fd, off_t(highest + 1) << off_t(clusterBits)) != 0 {
+            throw MacVMError("truncate \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        freeHint = 0
+        if fcntl(fd, F_FULLFSYNC) != 0 { fsync(fd) }
+        progress?(1)
+        result.hostBytesAfter = hostBytes()
+        return result
+    }
+
+    /// Bytes the file occupies on the host disk (holes excluded).
+    private func hostBytes() -> UInt64 {
+        var st = stat()
+        return fstat(fd, &st) == 0 ? UInt64(st.st_blocks) * 512 : 0
     }
 
     // MARK: Consistency check
@@ -503,8 +700,8 @@ final class QCOW2Image {
                 try QCOW2Image.pwriteAll(fd, Data(count: clusterSize), at: host)
             }
             try QCOW2Image.pwriteRaw(fd, src, count: count, at: host + UInt64(inCluster))
-            if entry != host | QCOW2Image.copiedFlag {
-                try setL2Entry(l2Off, l2i, host | QCOW2Image.copiedFlag)
+            if entry != host | cf {
+                try setL2Entry(l2Off, l2i, host | cf)
             }
             return
         }
@@ -523,7 +720,7 @@ final class QCOW2Image {
             }
             try QCOW2Image.pwriteAll(fd, cluster, at: newHost)
         }
-        try setL2Entry(l2Off, l2i, newHost | QCOW2Image.copiedFlag)
+        try setL2Entry(l2Off, l2i, newHost | cf)
         if host != 0 { try adjustRefcount(host, by: -1) }
     }
 
@@ -547,11 +744,11 @@ final class QCOW2Image {
             let new = try allocateCluster()
             try QCOW2Image.pwriteAll(fd, Data(count: clusterSize), at: new)
             l2Cache[new] = [UInt64](repeating: 0, count: l2Entries)
-            try setL1Entry(l1i, new | QCOW2Image.copiedFlag)
+            try setL1Entry(l1i, new | cf)
             return new
         }
         if try refcount(Int(off >> UInt64(clusterBits))) == 1 {
-            if e & QCOW2Image.copiedFlag == 0 { try setL1Entry(l1i, off | QCOW2Image.copiedFlag) }
+            if copiedFlags && e & QCOW2Image.copiedFlag == 0 { try setL1Entry(l1i, off | QCOW2Image.copiedFlag) }
             return off
         }
         // Shared with a snapshot: copy the table.  Its data clusters keep the
@@ -564,13 +761,13 @@ final class QCOW2Image {
             let host = copy[i] & QCOW2Image.offsetMask
             if host != 0, copy[i] & QCOW2Image.compressedFlag == 0 {
                 let rc = try refcount(Int(host >> UInt64(clusterBits)))
-                copy[i] = (copy[i] & ~QCOW2Image.copiedFlag) | (rc == 1 ? QCOW2Image.copiedFlag : 0)
+                copy[i] = (copy[i] & ~QCOW2Image.copiedFlag) | (rc == 1 ? cf : 0)
             }
             bytes.putBE64(copy[i], at: i * 8)
         }
         try QCOW2Image.pwriteAll(fd, bytes, at: new)
         cacheL2(new, copy)
-        try setL1Entry(l1i, new | QCOW2Image.copiedFlag)
+        try setL1Entry(l1i, new | cf)
         try adjustRefcount(off, by: -1)
         return new
     }

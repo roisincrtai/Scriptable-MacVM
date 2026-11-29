@@ -21,13 +21,13 @@ final class NBDServer {
     private static let EIO_: UInt32 = 5, EINVAL_: UInt32 = 22, ENOSPC_: UInt32 = 28, ENOTSUP_: UInt32 = 95
 
     let path: String
-    private let exports: [String: QCOW2Image]
+    private let exports: [String: QCOW2Disk]
     private let defaultExport: String
     private var server: UnixServer?
     /// Called (on a server thread) for unexpected I/O errors.
     var onError: ((String) -> Void)?
 
-    init(path: String, exports: [String: QCOW2Image], defaultExport: String) {
+    init(path: String, exports: [String: QCOW2Disk], defaultExport: String) {
         self.path = path
         self.exports = exports
         self.defaultExport = defaultExport
@@ -65,7 +65,7 @@ final class NBDServer {
         }
     }
 
-    private func transmissionFlags(_ image: QCOW2Image) -> UInt16 {
+    private func transmissionFlags(_ image: QCOW2Disk) -> UInt16 {
         // HAS_FLAGS | SEND_FLUSH | SEND_FUA | SEND_TRIM | SEND_WRITE_ZEROES | CAN_MULTI_CONN
         var flags: UInt16 = 1 | 4 | 8 | 32 | 64 | 256
         if image.readOnly { flags |= 2 }
@@ -73,7 +73,7 @@ final class NBDServer {
     }
 
     /// Returns the export to serve, or nil if the client aborted.
-    private func negotiate(_ io: NBDIO) throws -> QCOW2Image? {
+    private func negotiate(_ io: NBDIO) throws -> QCOW2Disk? {
         try io.write64(NBDServer.nbdMagic)
         try io.write64(NBDServer.optMagic)
         try io.write16(1 | 2)                          // FIXED_NEWSTYLE | NO_ZEROES
@@ -150,7 +150,7 @@ final class NBDServer {
 
     // MARK: Transmission
 
-    private func transmit(_ io: NBDIO, _ image: QCOW2Image) throws {
+    private func transmit(_ io: NBDIO, _ image: QCOW2Disk) throws {
         var buffer = Data(count: NBDServer.maxRequest)
         while true {
             let header = try io.read(28)

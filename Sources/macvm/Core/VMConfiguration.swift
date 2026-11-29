@@ -1,4 +1,5 @@
 import Foundation
+import SystemConfiguration
 import Virtualization
 
 /// A host folder exposed to the guest.  macOS 13+ guests auto-mount every
@@ -103,7 +104,7 @@ func makeConfiguration(bundle: VMBundle,
     config.storageDevices = storage
 
     let net = VZVirtioNetworkDeviceConfiguration()
-    net.attachment = VZNATNetworkDeviceAttachment()
+    net.attachment = try networkAttachment(bundle: bundle, settings: settings)
     guard let mac = VZMACAddress(string: settings.macAddress) else {
         throw MacVMError("settings.json has an invalid macAddress: \(settings.macAddress)")
     }
@@ -157,3 +158,42 @@ private func consoleLogHandle(_ bundle: VMBundle) -> FileHandle? {
     guard fm.createFile(atPath: log.path, contents: nil) else { return nil }
     return try? FileHandle(forWritingTo: log)
 }
+
+
+/// The global mode (network.yaml): every VM on the private NAT network, or
+/// every VM bridged onto the same host interface.
+func networkAttachment(bundle: VMBundle, settings: VMSettings) throws -> VZNetworkDeviceAttachment {
+    let config = PrivateNetworkConfig.load()
+    guard config.mode == "bridged" else {
+        return try PrivateNetwork.shared.attachment(bundle: bundle, settings: settings)
+    }
+    let interfaces = VZBridgedNetworkInterface.networkInterfaces
+    if interfaces.isEmpty {
+        throw MacVMError("the network is set to Bridged, but this build of macvm cannot bridge (it needs Apple's "
+                         + "com.apple.vm.networking entitlement); set it to NAT")
+    }
+    let wanted = config.bridgeInterface
+    guard let iface = interfaces.first(where: { $0.identifier == wanted }) ?? (wanted == nil ? interfaces.first : nil) else {
+        throw MacVMError("no host interface \(wanted ?? "") to bridge to; available: "
+                         + interfaces.map(\.identifier).joined(separator: ", "))
+    }
+    return VZBridgedNetworkDeviceAttachment(interface: iface)
+}
+
+/// Host interfaces a VM can be bridged to.  Virtualization lists them only
+/// for a build with the com.apple.vm.networking entitlement; otherwise the
+/// system's Ethernet and Wi-Fi interfaces are listed, so Bridged can still
+/// be configured (the VM then cannot start until the build can bridge).
+func bridgeableInterfaces() -> [(id: String, name: String)] {
+    let vz = VZBridgedNetworkInterface.networkInterfaces
+    if !vz.isEmpty { return vz.map { ($0.identifier, $0.localizedDisplayName ?? $0.identifier) } }
+    guard let all = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] else { return [] }
+    return all.compactMap { iface in
+        guard let bsd = SCNetworkInterfaceGetBSDName(iface) as String?, bsd.hasPrefix("en") else { return nil }
+        return (bsd, (SCNetworkInterfaceGetLocalizedDisplayName(iface) as String?) ?? bsd)
+    }
+}
+
+/// This build can attach VMs to a host interface (it has Apple's
+/// com.apple.vm.networking entitlement).
+var bridgingAvailable: Bool { !VZBridgedNetworkInterface.networkInterfaces.isEmpty }

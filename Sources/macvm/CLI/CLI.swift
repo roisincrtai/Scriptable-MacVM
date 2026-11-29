@@ -25,8 +25,22 @@ enum CLI {
                                              boot NAME in the app; its window shows the guest.
                                              Starts in debug mode: you see everything, but the
                                              guest and the app's controls are view-only
+      clone NAME NEW --snapshot SNAP [--hostname H]
+                                             linked clone NEW running on NAME's snapshot SNAP (NAME
+                                             may be running): no disk files of its own, it shares
+                                             NAME's.  NEW gets its own machine identifier and MAC
+                                             address and uses NAT; its guest is renamed H (default
+                                             NEW) at first boot.  It boots afresh
+      rename NAME NEW                        rename a stopped VM (its linked clones follow)
+      delete NAME                            delete a stopped VM: a linked clone's data goes back to
+                                             its base for good; a standalone VM goes to the Trash.
+                                             A VM with linked clones is refused
       debug-mode NAME on|off                 lock / unlock human control of a running VM
       stop NAME [--force]                    shut down (--force: power off)
+      pause NAME | resume NAME               freeze / continue a running guest in memory
+      suspend NAME [--discard]               save the guest's state to disk and stop; the next
+                                             start (or resume) continues where it left off.
+                                             --discard forgets a saved state (next start boots)
       stackshot NAME [-o FILE]               kernel stackshot of every guest thread (raw kcdata),
                                              taken by the agent without spawning: works when unresponsive
       ioreg NAME CLASS [-o FILE]             IORegistry properties of CLASS services (XML plist),
@@ -34,8 +48,20 @@ enum CLI {
       show NAME                              bring NAME's window forward
       status NAME [--json]                   state, IP, guest agent, display, snapshots
       ip NAME                                guest IPv4 on the NAT network
-      set NAME [--cpus N] [--memory GB] [--display WxH]     (VM stopped)
-      disk NAME list | add GB                qcow2 disks (add: VM stopped)
+      set NAME [--cpus N] [--memory GB] [--display WxH]     (VM stopped; --display also live)
+      set NAME [--ip IP|auto] [--dns IP,IP|auto]
+                                             the VM's fixed address on the private network; DNS
+                                             also applies live
+      network show [--json]                  the private NAT network and every VM's address
+      network set [--subnet CIDR] [--range FIRST-LAST] [--lease SECONDS] [--dns IP,IP|auto]
+                  [--mode nat|bridged[:IFACE]]
+                                             network settings for all VMs (network.yaml): NAT on
+                                             the private network (default 172.16.0.0/24) or
+                                             bridged; apply when no VM is running
+      network reserve MAC IP [--name N] | unreserve MAC
+                                             DHCP reservation (a VM's MAC sets that VM's address)
+      disk NAME list | add GB | compact      qcow2 disks (add, compact: VM stopped); compact gives
+                                             back host space of zeroed and freed clusters
       share NAME list | add N=PATH[:ro] | remove N
                                              host folders, mounted in the guest at
                                              "/Volumes/My Shared Files/N" (next boot)
@@ -46,6 +72,7 @@ enum CLI {
       snapshot NAME list [--json]
       snapshot NAME save SNAP [--live] [--force]   --live: running guest, memory included
       snapshot NAME restore SNAP             revert disks (VM stopped)
+      snapshot NAME rename SNAP NEW
       snapshot NAME delete SNAP
 
     Files (running VM)
@@ -98,9 +125,14 @@ enum CLI {
             case "install", "create": try install(&parser)
             case "start": try start(&parser)
             case "stop": try stop(&parser)
+            case "pause", "resume", "suspend": try pauseResume(command, &parser)
             case "stackshot": try stackshot(&parser)
             case "ioreg": try ioreg(&parser)
             case "debug-mode": try debugMode(&parser)
+            case "clone": try clone(&parser)
+            case "delete", "rm": try deleteVM(&parser)
+            case "rename", "mv": try renameVM(&parser)
+            case "network", "net": try network(&parser)
             case "show": try show(&parser)
             case "status": try status(&parser)
             case "ip": try ip(&parser)
@@ -285,6 +317,99 @@ enum CLI {
         print(try app(AppRequest(cmd: .start, name: name, snapshot: resume, recovery: recovery, debug: debug)).message ?? "started")
     }
 
+    private static func clone(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        let newName = try p.required("NEW")
+        guard let snap = try p.value("--snapshot") else { throw MacVMError("a linked clone runs on a snapshot: pass --snapshot SNAP") }
+        let hostname = try p.value("--hostname")
+        try p.finish()
+        // The app may be running the base VM: it owns the shared image files then.
+        if AppClient.isAppRunning {
+            print(try app(AppRequest(cmd: .clone, name: name, snapshot: snap, newName: newName, hostname: hostname)).message ?? "cloned")
+        } else {
+            let s = try VMOps.clone(Library.bundle(name), snapshot: snap, name: newName, hostname: hostname)
+            print("linked clone \(newName) of \(name) at \"\(snap)\": MAC \(s.macAddress), new machine identifier")
+        }
+        print("start it with: macvm start \(newName)")
+    }
+
+    private static func network(_ p: inout ArgParser) throws {
+        let action = p.next() ?? "show"
+        switch action {
+        case "show", "leases":
+            let json = p.flag("--json")
+            try p.finish()
+            if json {
+                struct Report: Codable { var config: PrivateNetworkConfig; var allocations: [PrivateNetwork.Allocation] }
+                return printJSON(Report(config: PrivateNetworkConfig.load(), allocations: PrivateNetwork.allocations()))
+            }
+            // The app knows which addresses its DHCP server has handed out.
+            if AppClient.isAppRunning, let text = try? app(AppRequest(cmd: .networkShow)).message { return print(text) }
+            print(NetworkReport.text())
+        case "set":
+            var c = PrivateNetworkConfig.load()
+            if let v = try p.value("--subnet") { c = c.movedTo(subnet: v) }
+            if let v = try p.value("--range") {
+                let parts = v.split(separator: "-").map { String($0).trimmingCharacters(in: .whitespaces) }
+                guard parts.count == 2 else { throw MacVMError("--range expects FIRST-LAST, e.g. 172.16.0.10-172.16.0.200") }
+                c.rangeStart = parts[0]; c.rangeEnd = parts[1]
+            }
+            if let v = try p.int("--lease") { c.leaseSeconds = v }
+            if let v = try p.value("--mode") {
+                let parts = v.split(separator: ":", maxSplits: 1).map(String.init)
+                guard parts[0] == "nat" || parts[0] == "bridged" else { throw MacVMError("--mode expects nat or bridged[:IFACE]") }
+                c.mode = parts[0]
+                c.bridgeInterface = parts[0] == "bridged" ? (parts.dropFirst().first ?? bridgeableInterfaces().first?.id) : c.bridgeInterface
+            }
+            if let v = try p.value("--dns") {
+                c.dns = v == "auto" ? nil : v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            }
+            try p.finish()
+            try c.validated()
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .networkSet, networkConfig: c)).message ?? "saved")
+            } else {
+                try c.save()
+                print("saved \(PrivateNetworkConfig.url.path); applies at the next VM start")
+            }
+        case "reserve":
+            let mac = try p.required("MAC")
+            let ip = try p.required("IP")
+            let name = try p.value("--name")
+            try p.finish()
+            print(try PrivateNetwork.reserve(mac: mac, ip: ip, name: name))
+        case "unreserve":
+            let mac = try p.required("MAC")
+            try p.finish()
+            print(try PrivateNetwork.unreserve(mac: mac))
+        default:
+            throw MacVMError("network actions: show [--json], set [--subnet CIDR] [--range FIRST-LAST] [--lease SECONDS] [--dns IP,IP|auto] [--mode nat|bridged[:IFACE]], reserve MAC IP [--name N], unreserve MAC")
+        }
+    }
+
+    private static func renameVM(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        let newName = try p.required("NEW")
+        try p.finish()
+        if AppClient.isAppRunning {
+            print(try app(AppRequest(cmd: .rename, name: name, newName: newName)).message ?? "renamed")
+        } else {
+            try VMOps.renameVM(Library.bundle(name), to: newName)
+            print("renamed \(name) to \(newName)")
+        }
+    }
+
+    private static func deleteVM(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        try p.finish()
+        if AppClient.isAppRunning {
+            print(try app(AppRequest(cmd: .delete, name: name)).message ?? "deleted")
+        } else {
+            try VMOps.deleteVM(Library.bundle(name))
+            print("deleted \(name)")
+        }
+    }
+
     private static func debugMode(_ p: inout ArgParser) throws {
         let bundle = Library.bundle(try p.required("NAME"))
         let state = try p.required("on|off")
@@ -292,6 +417,32 @@ enum CLI {
         guard state == "on" || state == "off" else { throw MacVMError("debug-mode expects on or off") }
         let reply = try ControlClient.request(bundle, ControlRequest(cmd: .debug, enabled: state == "on"))
         guard reply.ok else { throw MacVMError(reply.message ?? "debug-mode failed") }
+        print(reply.message ?? "ok")
+    }
+
+    private static func pauseResume(_ command: String, _ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        let discard = command == "suspend" && p.flag("--discard")
+        try p.finish()
+        let bundle = Library.bundle(name)
+        if discard {
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .discardState, name: name)).message ?? "ok")
+            } else {
+                guard bundle.isSuspended else { throw MacVMError("\(name) is not suspended") }
+                try VMOps.withLock(bundle, "settings") { try FileManager.default.removeItem(at: bundle.suspendedURL) }
+                print("saved state of \(name) discarded")
+            }
+            return
+        }
+        // Resuming a suspended (stopped) VM is a start.
+        if command == "resume", bundle.isSuspended, (try? ControlClient.request(bundle, ControlRequest(cmd: .ping))) == nil {
+            print("\(name) is suspended: starting it resumes it — use `macvm start \(name)`")
+            return
+        }
+        let cmd: ControlRequest.Command = command == "pause" ? .pause : command == "resume" ? .resume : .suspend
+        let reply = try ControlClient.request(bundle, ControlRequest(cmd: cmd))
+        guard reply.ok else { throw MacVMError(reply.message ?? "\(command) failed") }
         print(reply.message ?? "ok")
     }
 
@@ -372,7 +523,7 @@ enum CLI {
             print("state:     \(r.state) for \(r.uptimeSeconds)s (pid \(r.pid))")
             print("ip:        \(r.ip ?? "not leased yet")")
             print("agent:     \(r.agent ?? "unreachable — \(r.agentError ?? "?")")")
-            print("display:   \(r.display ?? "none (headless)")\(r.debugMode ? " — debug mode (view only)" : "")")
+            print("display:   \(r.display ?? "none (headless)")\(r.debugMode ? (r.humanControl == true ? " — debug mode (human has control)" : " — debug mode (view only)") : "")")
             print("live snap: \(r.liveSnapshots ? "available" : "unavailable (\(r.liveSnapshotProblem ?? ""))")")
             for s in r.shares { print("share:     \(s.name) → \(s.path)\(s.readOnly ? " (ro)" : "")") }
         } else {
@@ -386,8 +537,14 @@ enum CLI {
         let bundle = Library.bundle(try p.required("NAME"))
         try p.finish()
         let settings = try bundle.loadSettings()
-        guard let ip = GuestIP.lookup(macAddress: settings.macAddress) else {
-            throw MacVMError("no DHCP lease for \(settings.macAddress) yet (is the guest booted?)")
+        // The process running the VM knows its address; a VM on the private
+        // network keeps a fixed one in vm.yaml.
+        if BundleLock.holder(bundle)?.purpose == "run",
+           let ip = try? ControlClient.request(bundle, ControlRequest(cmd: .status)).status?.ip {
+            return print(ip)
+        }
+        guard let ip = settings.network?.ip ?? GuestIP.lookup(macAddress: settings.macAddress) else {
+            throw MacVMError("no address for \(bundle.name) yet (it gets one at its first start)")
         }
         print(ip)
     }
@@ -403,7 +560,33 @@ enum CLI {
             change.displayWidth = parts[0]
             change.displayHeight = parts[1]
         }
+        let netSpec: String? = nil
+        if try p.value("--network") != nil {
+            throw MacVMError("NAT or Bridged is set for all VMs: macvm network set --mode nat|bridged[:IFACE]")
+        }
+        let dnsSpec = try p.value("--dns")
+        let ipSpec = try p.value("--ip")
         try p.finish()
+        if netSpec != nil || dnsSpec != nil || ipSpec != nil {
+            var net = (try Library.bundle(name).loadSettings()).network ?? NetworkSettings()
+            if let spec = netSpec {
+                let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
+                guard let mode = NetworkSettings.Mode(rawValue: parts[0]) else { throw MacVMError("--network expects nat or bridged[:IFACE]") }
+                net.mode = mode
+                net.bridgeInterface = mode == .bridged ? parts.dropFirst().first : nil
+            }
+            if let spec = dnsSpec {
+                net.dns = spec == "auto" ? nil : spec.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            }
+            if let spec = ipSpec { net.ip = spec == "auto" ? nil : spec }
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .setNetwork, name: name, network: net)).message ?? "ok")
+            } else {
+                let s = try VMOps.setNetwork(Library.bundle(name), net)
+                print("network: \((s.network ?? NetworkSettings()).mode.rawValue), DNS \(s.network?.dns?.joined(separator: ",") ?? "auto")")
+            }
+            if change.cpus == nil && change.memoryGB == nil && change.displayWidth == nil { return }
+        }
         if AppClient.isAppRunning {
             print(try app(AppRequest(cmd: .set, name: name, hardware: change)).message ?? "ok")
         } else {
@@ -433,8 +616,15 @@ enum CLI {
             } else {
                 print("added disk\(try VMOps.addDisk(Library.bundle(name), gigabytes: gb)).qcow2")
             }
+        case "compact":
+            try p.finish()
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .compact, name: name)).message ?? "ok")
+            } else {
+                print(try VMOps.compact(Library.bundle(name)))
+            }
         default:
-            throw MacVMError("disk actions: list, add GB")
+            throw MacVMError("disk actions: list, add GB, compact")
         }
     }
 
@@ -530,6 +720,17 @@ enum CLI {
                 print("restored \"\(snap)\"" + (meta.live ? "; `macvm start \(name) --resume \(snap)` continues its memory state" : ""))
             }
 
+        case "rename", "mv":
+            let snap = try p.required("SNAP")
+            let newName = try p.required("NEW")
+            try p.finish()
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .snapshotRename, name: name, snapshot: snap, newName: newName)).message ?? "renamed")
+            } else {
+                try VMOps.renameSnapshot(bundle, from: snap, to: newName)
+                print("renamed \"\(snap)\" to \"\(newName)\"")
+            }
+
         case "delete", "rm":
             let snap = try p.required("SNAP")
             try p.finish()
@@ -541,7 +742,7 @@ enum CLI {
             }
 
         default:
-            throw MacVMError("snapshot actions: list, save, restore, delete")
+            throw MacVMError("snapshot actions: list, save, restore, rename, delete")
         }
     }
 
@@ -876,12 +1077,24 @@ enum CLI {
                 }
             }
             print("guest account: \(s.guestAccount!.fullName) (\(s.guestAccount!.user)); password stored in \(bundle.settingsURL.path)")
+        case "set":
+            let user = try p.required("USER")
+            let fullName = try p.value("--full-name")
+            try p.finish()
+            // The password comes from stdin, never the command line.
+            guard let password = readLine(strippingNewline: true), !password.isEmpty else {
+                throw MacVMError("give the password on stdin")
+            }
+            try bundle.update { s in
+                s.guestAccount = GuestAccount(fullName: fullName ?? s.guestAccount?.fullName ?? user, user: user, password: password)
+            }
+            print("guest account set to \(user); password stored in \(bundle.settingsURL.path)")
         case "show":
             try p.finish()
             guard let a = try bundle.loadSettings().guestAccount else { return print("no guest account") }
             print("guest account: \(a.fullName) (\(a.user)); password stored in \(bundle.settingsURL.path)")
         default:
-            throw MacVMError("account actions: generate, show")
+            throw MacVMError("account actions: generate, set USER (password on stdin), show")
         }
     }
 

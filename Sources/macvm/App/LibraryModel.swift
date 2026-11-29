@@ -8,11 +8,14 @@ final class LibraryModel: ObservableObject {
     @Published private(set) var controllers: [VMController] = []
     @Published var selection: String?
     @Published var showCreate = false
+    /// Rename / delete / create-VM request from the tree or a detail page.
+    @Published var action: TreeAction?
 
     private var timer: Timer?
     private var appServer: AppServer?
 
     private init() {
+        PrivateNetwork.ensureAllAddresses()
         refresh()
         selection = controllers.first?.id
         let server = AppServer(library: self)
@@ -77,6 +80,38 @@ final class LibraryModel: ObservableObject {
         if !controllers.contains(where: { $0.id == controller.id }) { controllers.append(controller) }
         selection = controller.id
         controller.install(options: options)
+    }
+
+    /// Linked clone of `controller`'s VM at `snapshot`, selected afterwards.
+    func clone(_ controller: VMController, snapshot: String, name: String, hostname: String? = nil) throws {
+        try VMOps.clone(controller.bundle, snapshot: snapshot, name: name, hostname: hostname)
+        refresh()
+        if let c = self.controller(named: name) { selection = c.id }
+    }
+
+    /// Deletes a stopped VM for good (a linked clone's disks go back to its base).
+    func delete(_ controller: VMController) throws {
+        guard !controller.isRunningHere, !controller.isInstalling else { throw MacVMError("stop \(controller.name) first") }
+        try VMOps.deleteVM(controller.bundle)
+        controllers.removeAll { $0.id == controller.id }
+        if selection == controller.id { selection = controllers.first?.id }
+        refresh()
+    }
+
+    /// Renames a stopped VM; its selection follows.
+    func rename(_ controller: VMController, to newName: String) throws {
+        guard !controller.isRunningHere, !controller.isInstalling else { throw MacVMError("stop \(controller.name) first") }
+        let wasSelected = selection == controller.id
+        try VMOps.renameVM(controller.bundle, to: newName)
+        controllers.removeAll { $0.id == controller.id }
+        refresh()
+        if wasSelected, let c = self.controller(named: newName) { selection = c.id }
+    }
+
+    /// New private-network settings: applied now if no VM is running here.
+    func applyNetwork(_ config: PrivateNetworkConfig) throws -> String {
+        let busy = controllers.contains { $0.isRunningHere }
+        return try PrivateNetwork.shared.apply(config, canReset: !busy)
     }
 
     func remove(_ controller: VMController) {

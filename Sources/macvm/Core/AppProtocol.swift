@@ -29,6 +29,9 @@ struct AppRequest: Codable {
         case ping, list, create, start, stop, show
         case snapshotSave, snapshotRestore, snapshotDelete
         case set, addDisk, shareAdd, shareRemove
+        case compact, setNetwork, discardState
+        case clone, delete, rename, snapshotRename
+        case networkShow, networkSet
     }
     var cmd: Command
     var name: String?
@@ -40,8 +43,14 @@ struct AppRequest: Codable {
     var hardware: VMOps.HardwareChange?
     var diskGB: Int?
     var share: String?
+    var network: NetworkSettings?
     /// start: begin in debug mode (human input locked).  CLI default: true.
     var debug: Bool?
+    /// clone: the new VM's name and its guest's computer name.
+    var newName: String?
+    var hostname: String?
+    /// networkSet: the private network's new settings.
+    var networkConfig: PrivateNetworkConfig?
 }
 
 struct InstallProgress: Codable {

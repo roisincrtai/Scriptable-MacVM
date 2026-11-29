@@ -25,16 +25,29 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
     /// The view showing this guest, set by whoever creates it (app display
     /// window or `macvm run` window).  Screenshots and input need it.
     weak var displayView: GuestDisplayView? {
-        didSet { displayView?.locked = debugMode }
+        didSet { displayView?.locked = inputLocked }
     }
-    /// Debug mode: automation is in control, so the display ignores the
-    /// human's keyboard and mouse and the app's controls are view-only.
+    /// Debug mode: automation drives the guest.  Until the human takes
+    /// control, the display ignores their keyboard and mouse and the app's
+    /// controls are view-only.
     var debugMode = false {
         didSet {
-            displayView?.locked = debugMode
+            if !debugMode { humanControl = false }
+            displayView?.locked = inputLocked
             onStateChange?()
         }
     }
+    /// The human took control during debug mode: their keyboard and mouse
+    /// reach the guest and the controls unlock, while debug mode — and the
+    /// automation in it — carries on.  Automation's `debug on` takes control back.
+    var humanControl = false {
+        didSet {
+            displayView?.locked = inputLocked
+            onStateChange?()
+        }
+    }
+    /// The human's input is blocked: debug mode, and they haven't taken control.
+    var inputLocked: Bool { debugMode && !humanControl }
     /// Asks the owner to show a display window (app: opens one).  nil when
     /// the owner can't (headless `macvm run`).
     var requestDisplay: (() -> Void)?
@@ -42,6 +55,8 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
     var onStop: ((Error?) -> Void)?
 
     private(set) var snapshotInProgress = false
+    /// This session restores a suspended VM (call `resumeSuspended`).
+    let resumingSuspended: Bool
     private var lock: BundleLock?
     /// The qcow2 disks and their NBD server; closed when the guest stops.
     private(set) var disks: DiskSet?
@@ -57,6 +72,12 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
             throw MacVMError("\(bundle.name) has no installed guest — run install first")
         }
         let lock = try BundleLock.acquire(bundle, purpose: "run")
+        // Starting from a live snapshot replaces the disk: a suspended state
+        // saved on top of the old disk no longer applies.
+        if restoringSnapshot != nil, bundle.isSuspended {
+            try? FileManager.default.removeItem(at: bundle.suspendedURL)
+        }
+        let resumingSuspended = restoringSnapshot == nil && bundle.isSuspended
         if let name = restoringSnapshot {
             let store = SnapshotStore(bundle: bundle)
             guard try store.meta(name).live else {
@@ -70,8 +91,14 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
         GuestTools.prepare(bundle)
         // A live snapshot must come back with exactly the hardware it was
         // saved with, so ignore per-run extra shares when resuming one.
-        let shares = effectiveShares(bundle: bundle, settings: settings,
-                                     extra: restoringSnapshot == nil ? extraShares : [])
+        // A suspended VM resumes with the shares it was saved with.
+        var settingsForShares = settings
+        if resumingSuspended, let data = try? Data(contentsOf: bundle.suspendedSharesURL),
+           let saved = try? JSONDecoder().decode([ShareRecord].self, from: data) {
+            settingsForShares.shares = saved
+        }
+        let shares = effectiveShares(bundle: bundle, settings: settingsForShares,
+                                     extra: (restoringSnapshot == nil && !resumingSuspended) ? extraShares : [])
         let config = try makeConfiguration(bundle: bundle, settings: settings, shares: shares,
                                            storage: try disks.storageDevices())
         var problem: String?
@@ -83,6 +110,7 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
         self.lock = lock
         self.disks = disks
         self.liveSnapshotProblem = problem
+        self.resumingSuspended = resumingSuspended
         self.vm = VZVirtualMachine(configuration: config)
         super.init()
         vm.delegate = self
@@ -144,6 +172,158 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
                         completion(nil)
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: Pause / suspend
+
+    func pause(completion: @escaping (Error?) -> Void) {
+        guard vm.canPause else { return completion(MacVMError("cannot pause in state \(stateName)")) }
+        vm.pause { result in
+            DispatchQueue.main.async {
+                if case .failure(let e) = result { completion(e) } else { completion(nil) }
+            }
+        }
+    }
+
+    func resume(completion: @escaping (Error?) -> Void) {
+        guard vm.canResume else { return completion(MacVMError("cannot resume in state \(stateName)")) }
+        vm.resume { result in
+            DispatchQueue.main.async {
+                if case .failure(let e) = result { completion(e) } else { completion(nil) }
+            }
+        }
+    }
+
+    /// Saves the guest's memory and device state to the VM folder and stops
+    /// it; the next start resumes exactly where it was.
+    func suspend(completion: @escaping (Result<String, Error>) -> Void) {
+        if let liveSnapshotProblem {
+            return completion(.failure(MacVMError("cannot suspend with this configuration: \(liveSnapshotProblem)")))
+        }
+        guard vm.state == .running || vm.state == .paused else {
+            return completion(.failure(MacVMError("guest is not running (\(stateName))")))
+        }
+        let fm = FileManager.default
+        let scratch = bundle.url.appendingPathComponent("suspended.partial")
+        try? fm.removeItem(at: scratch)
+        do { try fm.createDirectory(at: scratch, withIntermediateDirectories: true) } catch { return completion(.failure(error)) }
+        let save = {
+            self.vm.saveMachineStateTo(url: scratch.appendingPathComponent("State.vzvmsave")) { saveError in
+                DispatchQueue.main.async {
+                    if let saveError {
+                        try? fm.removeItem(at: scratch)
+                        self.vm.resume { _ in }
+                        return completion(.failure(MacVMError("saving machine state failed: \(saveError)")))
+                    }
+                    do {
+                        let records = self.shares.filter { $0.name != SharedFolder.toolsShareName }.map(\.record)
+                        try JSONEncoder().encode(records).write(to: scratch.appendingPathComponent("shares.json"))
+                        try? fm.removeItem(at: self.bundle.suspendedURL)
+                        try fm.moveItem(at: scratch, to: self.bundle.suspendedURL)
+                    } catch {
+                        try? fm.removeItem(at: scratch)
+                        self.vm.resume { _ in }
+                        return completion(.failure(error))
+                    }
+                    self.vm.stop { _ in
+                        DispatchQueue.main.async {
+                            self.finish(nil)
+                            completion(.success("suspended — the next start resumes where it left off"))
+                        }
+                    }
+                }
+            }
+        }
+        if vm.state == .paused {
+            save()
+        } else {
+            vm.pause { result in
+                DispatchQueue.main.async {
+                    if case .failure(let e) = result {
+                        try? fm.removeItem(at: scratch)
+                        return completion(.failure(MacVMError("pause failed: \(e)")))
+                    }
+                    save()
+                }
+            }
+        }
+    }
+
+    /// Restores the saved state of a suspended VM and runs it.
+    func resumeSuspended(completion: @escaping (Error?) -> Void) {
+        vm.restoreMachineStateFrom(url: bundle.suspendedStateURL) { error in
+            DispatchQueue.main.async {
+                if let error { return completion(MacVMError("restoring the suspended state failed: \(error)")) }
+                self.vm.resume { result in
+                    DispatchQueue.main.async {
+                        if case .failure(let error) = result { return completion(error) }
+                        try? FileManager.default.removeItem(at: self.bundle.suspendedURL)
+                        completion(nil)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Commands in the guest
+
+    /// Runs argv as root in the guest through the agent; returns the exit
+    /// code and combined output.
+    func runInGuest(_ argv: [String], timeout: Double = 30,
+                    completion: @escaping (Result<(Int32, String), Error>) -> Void) {
+        connectToAgent { result in
+            switch result {
+            case .failure(let e): completion(.failure(e))
+            case .success(let connection):
+                DispatchQueue.global().async {
+                    let channel = LineChannel(fd: connection.fileDescriptor, ownsDescriptor: false)
+                    var output = ""
+                    var outcome: Result<(Int32, String), Error> = .failure(MacVMError("guest agent closed the connection"))
+                    do {
+                        try channel.send(AgentRequest(op: .exec, exec: ExecRequest(argv: argv, timeout: timeout)))
+                        while let frame = try? channel.receive(Frame.self) {
+                            if frame.kind == .stdout || frame.kind == .stderr {
+                                if let d = frame.data, let t = String(data: d, encoding: .utf8) { output += t }
+                            } else if frame.kind == .exit {
+                                outcome = .success((Int32(frame.code ?? 0), output)); break
+                            } else if frame.kind == .error {
+                                outcome = .failure(MacVMError(frame.message ?? "error")); break
+                            }
+                        }
+                    } catch { outcome = .failure(error) }
+                    connection.close()
+                    DispatchQueue.main.async { completion(outcome) }
+                }
+            }
+        }
+    }
+
+    /// Sets the guest's DNS servers on every network service (nil or empty:
+    /// back to what DHCP provides).
+    /// Sets the guest's computer, local host and host names.
+    func applyHostname(_ name: String, completion: @escaping (Error?) -> Void) {
+        guard VMOps.isHostname(name) else { return completion(MacVMError("invalid computer name \"\(name)\"")) }
+        let script = "scutil --set ComputerName \(name) && scutil --set LocalHostName \(name) && scutil --set HostName \(name)"
+        runInGuest(["/bin/sh", "-c", script]) { result in
+            switch result {
+            case .failure(let e): completion(e)
+            case .success(let (code, out)):
+                completion(code == 0 ? nil : MacVMError("setting the computer name failed (\(code)): \(out)"))
+            }
+        }
+    }
+
+    func applyDNS(_ servers: [String]?, completion: @escaping (Error?) -> Void) {
+        let list = (servers ?? []).isEmpty ? "Empty" : servers!.joined(separator: " ")
+        let script = "networksetup -listallnetworkservices | tail -n +2 | sed 's/^\\*//' | "
+            + "while IFS= read -r s; do networksetup -setdnsservers \"$s\" \(list); done"
+        runInGuest(["/bin/sh", "-c", script]) { result in
+            switch result {
+            case .failure(let e): completion(e)
+            case .success(let (code, out)):
+                completion(code == 0 ? nil : MacVMError("setting DNS failed (\(code)): \(out)"))
             }
         }
     }

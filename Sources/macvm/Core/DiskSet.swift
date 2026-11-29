@@ -7,7 +7,7 @@ import Virtualization
 /// (or installer) that uses it.
 final class DiskSet {
     let bundle: VMBundle
-    let images: [QCOW2Image]
+    let images: [QCOW2Disk]
     private let server: NBDServer
     /// Called (on a server thread) for disk I/O errors.
     var onError: ((String) -> Void)? {
@@ -16,16 +16,9 @@ final class DiskSet {
 
     init(bundle: VMBundle, settings: VMSettings) throws {
         self.bundle = bundle
-        var images: [QCOW2Image] = []
-        for i in 0..<settings.diskSizes.count {
-            let url = bundle.diskURL(i)
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                throw MacVMError("missing disk \(url.lastPathComponent) in \(bundle.url.path)")
-            }
-            images.append(try QCOW2Image(url: url))
-        }
+        let images = try bundle.openDisks(settings)
         self.images = images
-        var exports: [String: QCOW2Image] = [:]
+        var exports: [String: QCOW2Disk] = [:]
         for (i, img) in images.enumerated() { exports["disk\(i)"] = img }
         server = NBDServer(path: bundle.nbdSocketPath, exports: exports, defaultExport: "disk0")
         try server.start()

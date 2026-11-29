@@ -14,6 +14,7 @@ import Foundation
 /// hw_address omits leading zeros per octet, so both sides are normalised.
 enum GuestIP {
     static func lookup(macAddress: String) -> String? {
+        if let ip = PrivateNetwork.shared.address(for: macAddress) { return ip }
         guard let text = try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8) else {
             return nil
         }
@@ -38,6 +39,37 @@ enum GuestIP {
         }
         return nil
     }
+
+    struct Lease: Identifiable {
+        var id: String { mac + ip }
+        let name: String
+        let ip: String
+        let mac: String
+    }
+
+    /// Every lease the host's DHCP server (the NAT network) handed out,
+    /// newest first.
+    static func allLeases() -> [Lease] {
+        guard let text = try? String(contentsOfFile: "/var/db/dhcpd_leases", encoding: .utf8) else { return [] }
+        var leases: [Lease] = []
+        var name = "", ip = "", hw = ""
+        for raw in text.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line == "{" { name = ""; ip = ""; hw = "" }
+            else if line.hasPrefix("name=") { name = String(line.dropFirst(5)) }
+            else if line.hasPrefix("ip_address=") { ip = String(line.dropFirst("ip_address=".count)) }
+            else if line.hasPrefix("hw_address=") {
+                var value = Substring(line.dropFirst("hw_address=".count))
+                if let comma = value.firstIndex(of: ",") { value = value[value.index(after: comma)...] }
+                hw = normalize(String(value))
+            } else if line == "}" && !ip.isEmpty {
+                leases.append(Lease(name: name, ip: ip, mac: hw))
+            }
+        }
+        return leases
+    }
+
+    static func normalizeMAC(_ mac: String) -> String { normalize(mac) }
 
     private static func normalize(_ mac: String) -> String {
         mac.lowercased().split(separator: ":").map { octet in

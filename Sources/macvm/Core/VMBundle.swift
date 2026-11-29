@@ -34,6 +34,13 @@ struct VMSettings: Codable {
     /// Local admin account inside the guest, generated for automation
     /// (sudo, Recovery, approvals).  Test VM only: stored in plain text.
     var guestAccount: GuestAccount?
+    /// Network attachment and DNS; nil means NAT with the DNS DHCP gives.
+    var network: NetworkSettings?
+    /// Computer name to set in the guest once its agent answers (a clone
+    /// gets its own); cleared when applied.
+    var pendingHostname: String?
+    /// Set for a linked clone: it has no disk files of its own.
+    var linked: LinkedClone?
 
     /// Virtual sizes of disk0, disk1, …
     var diskSizes: [UInt64] { [diskBytes] + (extraDiskBytes ?? []) }
@@ -48,6 +55,41 @@ struct VMSettings: Codable {
         self.displayHeight = displayHeight
         self.shares = shares
     }
+}
+
+/// A linked clone runs on a snapshot of another VM: its disks are heads
+/// inside the base VM's disk<N>.qcow2 files, sharing every cluster it has
+/// not changed.  Its folder holds vm.yaml, nvram.bin and its snapshots'
+/// side files only.
+struct LinkedClone: Codable, Equatable {
+    /// The VM it was cloned from: its parent in the VM tree.
+    var parent: String
+    /// The parent's snapshot it started from.
+    var snapshot: String
+    /// The VM folder (a sibling) whose disk files hold its data — the root
+    /// of the tree; clones of clones share it.
+    var storage: String
+    /// Its head's name in those files.
+    var head: String
+}
+
+struct NetworkSettings: Codable, Equatable {
+    enum Mode: String, Codable, CaseIterable {
+        /// macvm's private network (PrivateNetwork): own subnet and DHCP,
+        /// NAT to the outside, unreachable from outside.
+        case nat
+        /// Directly on a host interface's network.  Needs the
+        /// com.apple.vm.networking entitlement, which Apple grants on request.
+        case bridged
+    }
+    var mode: Mode = .nat
+    /// BSD name of the host interface for bridged mode (e.g. en0).
+    var bridgeInterface: String?
+    /// DNS servers set in the guest; nil keeps what DHCP provides.
+    var dns: [String]?
+    /// The VM's fixed address on the private NAT network (assigned at its
+    /// first start).
+    var ip: String?
 }
 
 struct GuestAccount: Codable {
@@ -103,6 +145,11 @@ struct VMBundle {
     /// Where the control socket really lives (falls back to /tmp for long paths).
     var controlSocketPath: String { socketPath(for: controlSocketURL) }
     var nbdSocketURL: URL     { url.appendingPathComponent("nbd.sock") }
+    /// Saved machine state of a suspended VM (resumed by the next start).
+    var suspendedURL: URL     { url.appendingPathComponent("suspended") }
+    var suspendedStateURL: URL { suspendedURL.appendingPathComponent("State.vzvmsave") }
+    var suspendedSharesURL: URL { suspendedURL.appendingPathComponent("shares.json") }
+    var isSuspended: Bool { FileManager.default.fileExists(atPath: suspendedStateURL.path) }
     var nbdSocketPath: String { socketPath(for: nbdSocketURL) }
     var name: String          { url.lastPathComponent }
 
@@ -112,6 +159,29 @@ struct VMBundle {
     }
 
     var isInstalled: Bool { (try? loadSettings())?.installed == true }
+
+    /// Another VM folder next to this one.
+    func sibling(_ name: String) -> VMBundle {
+        VMBundle(url: url.deletingLastPathComponent().appendingPathComponent(name, isDirectory: true))
+    }
+
+    /// The folder whose disk<N>.qcow2 hold this VM's disks.
+    func storage(_ settings: VMSettings) -> VMBundle {
+        settings.linked.map { sibling($0.storage) } ?? self
+    }
+
+    /// This VM's disks, through the process-wide DiskRegistry (a linked
+    /// clone and its base share their image files).
+    func openDisks(_ settings: VMSettings) throws -> [QCOW2Disk] {
+        let store = storage(settings)
+        return try settings.diskSizes.indices.map { i in
+            let url = store.diskURL(i)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw MacVMError("missing disk \(url.lastPathComponent) in \(store.url.path)")
+            }
+            return QCOW2Disk(image: try DiskRegistry.image(url), head: settings.linked?.head)
+        }
+    }
 
     func createDirectory() throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -171,7 +241,7 @@ struct VMBundle {
 
     /// Host bytes used by the disk files (qcow2 grows as the guest writes).
     var diskAllocatedBytes: UInt64? {
-        guard let settings = try? loadSettings() else { return nil }
+        guard let settings = try? loadSettings(), settings.linked == nil else { return nil }
         var total: UInt64 = 0
         for i in settings.diskSizes.indices {
             let values = try? diskURL(i).resourceValues(forKeys: [.totalFileAllocatedSizeKey])
