@@ -135,6 +135,8 @@ outside can reach them.
 With Bridged, every VM is on the chosen host interface's network. That needs
 Apple's `com.apple.vm.networking` entitlement in the build.
 
+AI agents: [doc/ai/skill-scriptable-macvm.md](doc/ai/skill-scriptable-macvm.md) explains how to use macvm for testing.
+
 ## The development interface
 
 ### Run commands and move files

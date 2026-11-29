@@ -12,7 +12,7 @@ import Virtualization
 /// offline commands work directly on the VM folder.
 enum CLI {
     static let usage = """
-    usage: macvm <command> …          (no command: open the MacVM app)
+    usage: macvm <command> …          (no command: open Scriptable MacVM)
 
     VMs are folders in $MACVM_HOME or ~/Documents/macvm/<NAME>/ with disk<N>.qcow2.
 
@@ -105,8 +105,9 @@ enum CLI {
       type NAME --account-user | --account-password
                                              type the guest account's name / password
                                              (from vm.yaml; never printed)
-      account NAME generate [--user U] [--full-name F] | show
-                                             test admin account for the guest, kept in vm.yaml
+      account NAME generate [--user U] [--full-name F] | set USER [--full-name F] | show
+                                         the guest account macvm logs in with, kept in vm.yaml
+                                         (set: password on stdin, never on the command line)
       click NAME X Y [--right] [--double]    X Y in screenshot pixels
       move NAME X Y
       drag NAME X1 Y1 X2 Y2
