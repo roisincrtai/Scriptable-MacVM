@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+# macvm-guest-agent for Linux guests.
+#
+# Runs as root (systemd unit macvm-guest-agent.service, installed by the
+# cloud-init seed macvm writes when it imports a Linux image) and serves the
+# macvm wire protocol (src/wire/Wire.swift) on virtio-vsock port 7219:
+#
+#   host -> agent: one JSON line per connection, an AgentRequest
+#   agent -> host: ping -> one "hello" frame; exec -> "stdout"/"stderr" frames,
+#                  then exactly one "exit" or "error" frame
+#
+# Binary payloads (stdin, stdout, stderr) are base64 strings, as Swift's
+# JSONEncoder writes Data.  Only the Python 3 standard library is used:
+# every cloud image that runs cloud-init has it.
+#
+#   macvm-guest-agent                 listen on vsock (in the guest)
+#   macvm-guest-agent --unix PATH     listen on a Unix socket (tests)
+
+import base64
+import json
+import os
+import platform
+import pwd
+import select
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+AGENT_VERSION = "5"
+WIRE_VERSION = 1
+PORT = 7219
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+MAX_LINE = 64 << 20
+
+
+def log(msg):
+    print("macvm-guest-agent: " + msg, file=sys.stderr, flush=True)
+
+
+def os_description():
+    name = platform.system()
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    name = line.split("=", 1)[1].strip().strip('"')
+                    break
+    except OSError:
+        pass
+    return "%s; kernel %s %s" % (name, platform.release(), platform.machine())
+
+
+class Channel:
+    """Newline-delimited JSON over a connected socket."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.buf = b""
+        self.lock = threading.Lock()
+
+    def receive(self):
+        while b"\n" not in self.buf:
+            if len(self.buf) > MAX_LINE:
+                raise ValueError("line too long")
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                if self.buf:
+                    raise ValueError("connection closed mid-message")
+                return None
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def send(self, frame):
+        data = (json.dumps(frame, separators=(",", ":")) + "\n").encode()
+        with self.lock:
+            self.sock.sendall(data)
+
+
+def frame(kind, data=None, code=None, message=None):
+    f = {"kind": kind}
+    if data is not None:
+        f["data"] = base64.b64encode(data).decode()
+    if code is not None:
+        f["code"] = code
+    if message is not None:
+        f["message"] = message
+    return f
+
+
+def host_gone(sock):
+    """True when the host closed its side of the connection."""
+    try:
+        r, _, _ = select.select([sock], [], [], 0)
+        if not r:
+            return False
+        return sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError:
+        return True
+
+
+def run_exec(req, ch):
+    argv = list(req.get("argv") or [])
+    if not argv:
+        raise ValueError("empty argv")
+    env = {"PATH": DEFAULT_PATH, "HOME": "/root", "LANG": "C.UTF-8"}
+    user = req.get("user")
+    if user:
+        try:
+            pw = pwd.getpwnam(user)
+        except KeyError:
+            raise ValueError("no such guest user %s" % user)
+        # As that user, with a login environment (HOME, USER, groups).
+        argv = ["/usr/sbin/runuser", "-u", user, "--", "/usr/bin/env", "PATH=" + DEFAULT_PATH] + argv
+        env["HOME"] = pw.pw_dir
+        env["USER"] = user
+        env["LOGNAME"] = user
+    for k, v in (req.get("env") or {}).items():
+        env[k] = v
+    stdin_data = base64.b64decode(req["stdin"]) if req.get("stdin") else b""
+
+    try:
+        proc = subprocess.Popen(argv, cwd=req.get("cwd") or "/", env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True, close_fds=True)
+    except OSError as e:
+        raise ValueError("cannot run %s: %s" % (argv[0], e.strerror))
+
+    def feed():
+        try:
+            if stdin_data:
+                proc.stdin.write(stdin_data)
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+    threading.Thread(target=feed, daemon=True).start()
+
+    timeout = req.get("timeout")
+    deadline = time.monotonic() + float(timeout) if timeout else None
+    streams = {proc.stdout.fileno(): "stdout", proc.stderr.fileno(): "stderr"}
+    killed = None
+
+    def kill_tree():
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    while streams:
+        wait = 1.0
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                killed = "timed out after %ds" % int(timeout)
+                kill_tree()
+                break
+            wait = min(wait, left)
+        try:
+            ready, _, _ = select.select(list(streams) + [ch.sock], [], [], wait)
+        except InterruptedError:
+            continue
+        if ch.sock in ready and host_gone(ch.sock):
+            killed = "host disconnected"
+            kill_tree()
+            break
+        for fd in ready:
+            if fd not in streams:
+                continue
+            data = os.read(fd, 65536)
+            if not data:
+                del streams[fd]
+                continue
+            try:
+                ch.send(frame(streams[fd], data=data))
+            except OSError:
+                killed = "host disconnected"
+                kill_tree()
+                streams.clear()
+                break
+
+    status = proc.wait()
+    if killed:
+        try:
+            ch.send(frame("error", message=killed))
+        except OSError:
+            pass
+        return
+    code = status if status >= 0 else 128 - status   # negative: killed by that signal
+    ch.send(frame("exit", code=code))
+
+
+def handle(conn):
+    ch = Channel(conn)
+    try:
+        req = ch.receive()
+        if req is None:
+            return
+        op = req.get("op")
+        if op == "ping":
+            ch.send(frame("hello", message="macvm-guest-agent %s wire %d; %s"
+                          % (AGENT_VERSION, WIRE_VERSION, os_description())))
+        elif op == "exec":
+            try:
+                run_exec(req.get("exec") or {}, ch)
+            except ValueError as e:
+                ch.send(frame("error", message=str(e)))
+        elif op in ("stackshot", "ioreg"):
+            ch.send(frame("error", message="%s is only available in macOS guests" % op))
+        else:
+            ch.send(frame("error", message="unknown request %r" % op))
+    except Exception as e:      # one bad connection must not stop the agent
+        try:
+            ch.send(frame("error", message="agent: %s" % e))
+        except OSError:
+            pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--unix":
+        path = sys.argv[2]
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        log("%s TEST MODE listening on %s" % (AGENT_VERSION, path))
+    else:
+        srv = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((socket.VMADDR_CID_ANY, PORT))
+        log("%s listening on vsock port %d" % (AGENT_VERSION, PORT))
+    srv.listen(16)
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except InterruptedError:
+            continue
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()

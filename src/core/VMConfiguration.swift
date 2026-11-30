@@ -82,26 +82,35 @@ func makeConfiguration(bundle: VMBundle,
                        storage: [VZStorageDeviceConfiguration]) throws -> VZVirtualMachineConfiguration {
     let config = VZVirtualMachineConfiguration()
 
-    let platform = VZMacPlatformConfiguration()
-    platform.hardwareModel = try bundle.loadHardwareModel(settings)
-    platform.machineIdentifier = try bundle.loadMachineIdentifier(settings)
-    platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: bundle.auxStorageURL)
-    config.platform = platform
-    config.bootLoader = VZMacOSBootLoader()
+    if settings.isLinux {
+        // Generic platform, UEFI, virtio GPU, USB input (see LinuxGuest).
+        try LinuxGuest.configure(config, bundle: bundle, settings: settings)
+    } else {
+        let platform = VZMacPlatformConfiguration()
+        platform.hardwareModel = try bundle.loadHardwareModel(settings)
+        platform.machineIdentifier = try bundle.loadMachineIdentifier(settings)
+        platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: bundle.auxStorageURL)
+        config.platform = platform
+        config.bootLoader = VZMacOSBootLoader()
+
+        let graphics = VZMacGraphicsDeviceConfiguration()
+        graphics.displays = [
+            VZMacGraphicsDisplayConfiguration(widthInPixels: settings.displayWidth,
+                                              heightInPixels: settings.displayHeight,
+                                              pixelsPerInch: 144),
+        ]
+        config.graphicsDevices = [graphics]
+        config.pointingDevices = [VZMacTrackpadConfiguration()]
+        config.keyboards = [VZMacKeyboardConfiguration()]
+    }
 
     config.cpuCount = settings.cpuCount
     config.memorySize = settings.memoryBytes
 
-    let graphics = VZMacGraphicsDeviceConfiguration()
-    graphics.displays = [
-        VZMacGraphicsDisplayConfiguration(widthInPixels: settings.displayWidth,
-                                          heightInPixels: settings.displayHeight,
-                                          pixelsPerInch: 144),
-    ]
-    config.graphicsDevices = [graphics]
-
-    // qcow2 disks served by macvm's own engine (see DiskSet / NBDServer).
+    // qcow2 disks served by macvm's own engine (see DiskSet / NBDServer);
+    // a Linux guest also gets its cloud-init seed, read-only, last.
     config.storageDevices = storage
+    if settings.isLinux, let seed = try LinuxGuest.seedDevice(bundle) { config.storageDevices.append(seed) }
 
     let net = VZVirtioNetworkDeviceConfiguration()
     net.attachment = try networkAttachment(bundle: bundle, settings: settings)
@@ -111,8 +120,6 @@ func makeConfiguration(bundle: VMBundle,
     net.macAddress = mac
     config.networkDevices = [net]
 
-    config.pointingDevices = [VZMacTrackpadConfiguration()]
-    config.keyboards = [VZMacKeyboardConfiguration()]
     config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
     config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
 
@@ -124,7 +131,10 @@ func makeConfiguration(bundle: VMBundle,
         for share in shares {
             dirs[share.name] = VZSharedDirectory(url: share.url, readOnly: share.readOnly)
         }
-        let fs = VZVirtioFileSystemDeviceConfiguration(tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag)
+        // macOS guests mount the automount tag under "/Volumes/My Shared Files";
+        // Linux guests mount linuxShareTag at /mnt/macvm (fstab from the seed).
+        let tag = settings.isLinux ? linuxShareTag : VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
+        let fs = VZVirtioFileSystemDeviceConfiguration(tag: tag)
         fs.share = VZMultipleDirectoryShare(directories: dirs)
         config.directorySharingDevices = [fs]
     }

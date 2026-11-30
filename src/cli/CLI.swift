@@ -18,6 +18,11 @@ enum CLI {
 
     VMs
       list [--json]                          all VMs, state, install progress
+      import NAME IMAGE [--cpus N] [--memory GB] [--disk GB]
+                                             create a Linux VM from a cloud image (qcow2, including
+                                             compressed clusters, or raw); cloud-init sets up the
+                                             guest account, DHCP, shares at /mnt/macvm and the guest
+                                             agent on first boot
       install NAME [--cpus N] [--memory GB] [--disk GB] [--ipsw FILE] [--force] [--no-wait]
                                              create NAME and install macOS in the app
                                              (restore image downloads to ~/Downloads)
@@ -143,6 +148,7 @@ enum CLI {
             case "ip": try ip(&parser)
             case "set": try set(&parser)
             case "disk": try disk(&parser)
+            case "import": try importImage(&parser)
             case "share": try share(&parser)
             case "run": try run(&parser)
             case "snapshot", "snap": try snapshot(&parser)
@@ -275,6 +281,34 @@ enum CLI {
                 return
             }
         }
+    }
+
+    /// A Linux VM from a cloud image (qcow2 or raw); see LinuxGuest.
+    private static func importImage(_ p: inout ArgParser) throws {
+        let name = try p.required("NAME")
+        let image = URL(fileURLWithPath: (try p.required("IMAGE") as NSString).expandingTildeInPath)
+        var options = LinuxGuest.Options()
+        if let v = try p.int("--cpus") { options.cpus = v }
+        if let v = try p.int("--memory") { options.memoryGB = UInt64(v) }
+        if let v = try p.int("--disk") { options.diskGB = UInt64(v) }
+        try p.finish()
+        try Library.validate(name: name)
+        try FileManager.default.createDirectory(at: Library.root, withIntermediateDirectories: true)
+        options.network = PrivateNetworkConfig.load().newVMNetwork(dns: nil)
+        let bundle = Library.bundle(name)
+        var lastPercent = -1
+        try LinuxGuest.importImage(image, into: bundle, options: options) { fraction in
+            let percent = Int(fraction * 100)
+            if percent != lastPercent {
+                lastPercent = percent
+                FileHandle.standardError.write("\rmacvm: importing \(percent)%\u{1B}[K".data(using: .utf8)!)
+            }
+        }
+        FileHandle.standardError.write("\n".data(using: .utf8)!)
+        try PrivateNetwork.ensureAddress(bundle)
+        let s = try bundle.loadSettings()
+        print("imported \(name): Linux, \(s.cpuCount) CPU, \(formatBytes(s.memoryBytes)) RAM, \(formatBytes(s.diskBytes)) disk")
+        print("start it with: macvm start \(name)   (cloud-init sets up the account and guest agent on first boot)")
     }
 
     /// Install in this process (no app).

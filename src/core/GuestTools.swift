@@ -48,6 +48,28 @@ enum GuestTools {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
+    /// The Linux guest agent and its systemd unit: in
+    /// MacVM.app/Contents/Resources/linux-guest-agent, or in the source tree
+    /// (src/guest-agent/linux) during development.
+    static func locateLinuxAgent() -> (script: URL, unit: URL)? {
+        var dirs: [URL] = []
+        if let res = Bundle.main.resourceURL { dirs.append(res.appendingPathComponent("linux-guest-agent")) }
+        // Run through the bin/macvm symlink, Bundle.main is not the app: go from
+        // the real executable (MacVM.app/Contents/MacOS/MacVM) to Resources.
+        let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        dirs.append(exe.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/linux-guest-agent"))
+        if let env = ProcessInfo.processInfo.environment["MACVM_LINUX_AGENT_DIR"] { dirs.append(URL(fileURLWithPath: env)) }
+        for dir in dirs {
+            let script = dir.appendingPathComponent(agentBinaryName)
+            let unit = dir.appendingPathComponent("\(agentBinaryName).service")
+            if FileManager.default.fileExists(atPath: script.path), FileManager.default.fileExists(atPath: unit.path) {
+                return (script, unit)
+            }
+        }
+        return nil
+    }
+
     private static func write(_ text: String, to url: URL, executable: Bool) throws {
         try text.write(to: url, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: executable ? 0o755 : 0o644],

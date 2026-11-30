@@ -1,0 +1,13 @@
+[Unit]
+Description=macvm guest agent (host commands over virtio-vsock)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStartPre=-/sbin/modprobe vmw_vsock_virtio_transport
+ExecStart=/usr/local/libexec/macvm-guest-agent
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

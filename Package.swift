@@ -5,11 +5,11 @@
 //
 //   macvm               MacVM.app: SwiftUI app for humans, and a CLI when run
 //                       with a command (`MacVM.app/Contents/MacOS/MacVM exec …`).
-//   macvm-guest-agent   runs inside the guest as a root LaunchDaemon and
+//   macvm-guest-agent   macOS guests: runs inside the guest as a root LaunchDaemon and
 //                       executes commands sent over virtio-vsock.
 //   MacVMWire           framing + message types shared by the two.
 //   MacVMYAML           self-contained YAML 1.2 parser / emitter / Codable
-//                       (vm.yaml); tested by Tests/MacVMYAMLTests.
+//                       (vm.yaml); tested by tests/MacVMYAMLTests.
 //
 // Self-contained: no dependencies outside the macOS SDK.  Build with
 // ./build.sh, which assembles and signs MacVM.app (swift build alone
@@ -23,21 +23,22 @@ let package = Package(
     targets: [
         .target(
             name: "MacVMWire",
-            path: "Sources/MacVMWire"
+            path: "src/wire"
         ),
         .target(
             name: "MacVMYAML",
-            path: "Sources/MacVMYAML"
+            path: "src/yaml"
         ),
         .testTarget(
             name: "MacVMYAMLTests",
             dependencies: ["MacVMYAML"],
-            path: "Tests/MacVMYAMLTests"
+            path: "tests/MacVMYAMLTests"
         ),
         .executableTarget(
             name: "macvm",
             dependencies: ["MacVMWire", "MacVMYAML"],
-            path: "Sources/macvm",
+            path: "src",
+            sources: ["ui", "cli", "core"],
             linkerSettings: [
                 .linkedFramework("Virtualization"),
                 .linkedFramework("AppKit"),
@@ -48,7 +49,7 @@ let package = Package(
         .executableTarget(
             name: "macvm-guest-agent",
             dependencies: ["MacVMWire"],
-            path: "Sources/macvm-guest-agent"
+            path: "src/guest-agent/macos"
         ),
     ],
     swiftLanguageVersions: [.v5]

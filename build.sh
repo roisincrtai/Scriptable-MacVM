@@ -47,6 +47,11 @@ cp "$BIN/macvm" "$APP/Contents/MacOS/MacVM"
 # The guest agent is copied into each guest through the read-only
 # macvm-tools share; it ships next to the main binary.
 cp "$BIN/macvm-guest-agent" "$APP/Contents/MacOS/macvm-guest-agent"
+# The Linux guest agent (Python 3) and its systemd unit; the cloud-init seed
+# of an imported Linux image installs them.
+mkdir -p "$APP/Contents/Resources/linux-guest-agent"
+cp "$SRC/src/guest-agent/linux/macvm-guest-agent" "$SRC/src/guest-agent/linux/macvm-guest-agent.service" \
+   "$APP/Contents/Resources/linux-guest-agent/"
 
 codesign --force --sign - "$APP/Contents/MacOS/macvm-guest-agent"
 codesign --force --sign - --entitlements "$SRC/macvm.entitlements" "$APP"

@@ -305,7 +305,8 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
     /// Sets the guest's computer, local host and host names.
     func applyHostname(_ name: String, completion: @escaping (Error?) -> Void) {
         guard VMOps.isHostname(name) else { return completion(MacVMError("invalid computer name \"\(name)\"")) }
-        let script = "scutil --set ComputerName \(name) && scutil --set LocalHostName \(name) && scutil --set HostName \(name)"
+        let script = settings.isLinux ? LinuxGuest.hostnameScript(name)
+            : "scutil --set ComputerName \(name) && scutil --set LocalHostName \(name) && scutil --set HostName \(name)"
         runInGuest(["/bin/sh", "-c", script]) { result in
             switch result {
             case .failure(let e): completion(e)
@@ -317,7 +318,8 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
 
     func applyDNS(_ servers: [String]?, completion: @escaping (Error?) -> Void) {
         let list = (servers ?? []).isEmpty ? "Empty" : servers!.joined(separator: " ")
-        let script = "networksetup -listallnetworkservices | tail -n +2 | sed 's/^\\*//' | "
+        let script = settings.isLinux ? LinuxGuest.dnsScript(servers)
+            : "networksetup -listallnetworkservices | tail -n +2 | sed 's/^\\*//' | "
             + "while IFS= read -r s; do networksetup -setdnsservers \"$s\" \(list); done"
         runInGuest(["/bin/sh", "-c", script]) { result in
             switch result {

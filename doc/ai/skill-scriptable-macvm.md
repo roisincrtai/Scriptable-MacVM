@@ -229,6 +229,22 @@ expected.
 - Look at the driver: `systemextensionsctl list`, `$M ioreg VM ClassName`,
   `log show --last 5m --predicate 'eventMessage CONTAINS "YourDriver"'` in the guest.
 
+### Linux guests
+
+```bash
+$M import linux-base ~/Downloads/noble-server-cloudimg-arm64.img --disk 32 --memory 4
+$M start linux-base            # cloud-init: account, autologin on tty1, DHCP, shares, agent
+$M exec linux-base -- uname -a # the Linux guest agent (src/guest-agent/linux), same protocol
+$M snapshot linux-base save clean; $M clone linux-base test1 --snapshot clean
+```
+
+An imported image (qcow2, including compressed clusters, or raw) boots with
+UEFI on the generic platform. Its read-only seed disk (`cidata.iso`) sets up
+the guest account from vm.yaml with passwordless sudo, autologin on the
+console, DHCP on any Ethernet interface (so clones keep working), the macvm
+shares at `/mnt/macvm`, and the guest agent as a systemd service on vsock.
+Drive the console like a person: `type`, `key`, `ocr`, `screenshot`.
+
 ### Give a guest a disk from an NBD server
 
 ```bash
@@ -266,7 +282,7 @@ guest cannot start programs; `$M console VM` shows the serial log.
 ## 9. Testing macvm itself
 
 ```bash
-MACVM=$M BASE=base SNAP=clean Tests/product/macvm-tests.sh [--offline]
+MACVM=$M BASE=base SNAP=clean tests/product/macvm-tests.sh [--offline]
 $M debug qcow2 selftest /tmp/q --rounds 600 --seed 1
 ```
 

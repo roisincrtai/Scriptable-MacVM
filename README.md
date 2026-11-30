@@ -228,15 +228,15 @@ Do this only in a guest: it relaxes the system's code-signing checks.
 * **Guest agent**: virtio-vsock port 7219.
 
 All three speak newline-delimited JSON, one request per connection
-(`Sources/macvm/Core/AppProtocol.swift`, `Sources/macvm/Core/ControlServer.swift`,
-`Sources/MacVMWire`).
+(`src/core/AppProtocol.swift`, `src/core/ControlServer.swift`,
+`src/wire`).
 
 ## Design notes
 
 * The Virtualization framework boots raw images, host block devices or NBD.
   MacVM serves its qcow2 disks through a private Unix-socket NBD server that
   runs as threads in the VM's own process.
-* qcow2 engine (`Sources/macvm/Core/QCOW2.swift`): v2/v3, 16-bit refcounts,
+* qcow2 engine (`src/core/QCOW2.swift`): v2/v3, 16-bit refcounts,
   copy-on-write, discard/zero, internal snapshots, consistency check, in-place
   compaction (zero clusters freed, free clusters punched out, tail truncated;
   snapshots kept). Metadata
@@ -257,10 +257,10 @@ All three speak newline-delimited JSON, one request per connection
 swift test --scratch-path build/swiftpm          # YAML library
 $M debug qcow2 selftest /tmp/q --rounds 600      # random I/O and snapshots against a shadow copy
 $M debug qcow2 check FILE
-MACVM=$M BASE=dev SNAP=clean Tests/product/macvm-tests.sh [--offline]
+MACVM=$M BASE=dev SNAP=clean tests/product/macvm-tests.sh [--offline]
 ```
 
-`Tests/product/macvm-tests.sh` tests the product through the CLI: linked
+`tests/product/macvm-tests.sh` tests the product through the CLI: linked
 clones (and clones of clones), rename, delete rules, snapshot rename and
 delete, network settings, reservations and the global mode, guest accounts;
 and, booting linked clones of `BASE`: DHCP, NAT and computer name, two VMs on

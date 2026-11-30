@@ -126,16 +126,22 @@ final class GuestDisplayWindow: NSObject, NSWindowDelegate {
     var shouldClose: (() -> Bool)?
     var onClose: (() -> Void)?
 
+    /// The window opens at the display's size on Retina: one guest pixel per
+    /// screen pixel, so text is drawn natively, never scaled.  When resized,
+    /// the guest's display follows the window (still 1:1) and the window keeps
+    /// the display's aspect ratio.
     init(vm: VZVirtualMachine, title: String, pixelWidth: Int, pixelHeight: Int) {
         view = GuestDisplayView()
         view.virtualMachine = vm
         view.capturesSystemKeys = true
         view.automaticallyReconfiguresDisplay = true
+        let pixelsPerPoint: CGFloat = 2
 
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: CGFloat(pixelWidth) / 2,
-                                              height: CGFloat(pixelHeight) / 2),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: CGFloat(pixelWidth) / pixelsPerPoint,
+                                              height: CGFloat(pixelHeight) / pixelsPerPoint),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
+        window.contentAspectRatio = NSSize(width: pixelWidth, height: pixelHeight)
         super.init()
 
         bannerLabel.font = .systemFont(ofSize: 12, weight: .medium)

@@ -157,7 +157,8 @@ enum VMOps {
                              to: dest.auxStorageURL)
             var s = src
             s.macAddress = VZMACAddress.randomLocallyAdministered().string
-            s.machineIdentifier = VZMacMachineIdentifier().dataRepresentation
+            s.machineIdentifier = src.isLinux ? VZGenericMachineIdentifier().dataRepresentation
+                                              : VZMacMachineIdentifier().dataRepresentation
             s.snapshots = nil
             s.pendingHostname = host
             // Its own address (assigned below); only DNS carries over.
@@ -172,6 +173,11 @@ enum VMOps {
             s.linked = LinkedClone(parent: source.name, snapshot: snapshot,
                                    storage: source.storage(src).name, head: head)
             try dest.save(s)
+            // A Linux clone keeps its base's cloud-init seed (same account and agent).
+            if src.isLinux, FileManager.default.fileExists(atPath: source.seedURL.path) {
+                try copyFileData(source.seedURL, to: dest.seedURL)
+                chmod(dest.seedURL.path, 0o600)
+            }
             try PrivateNetwork.ensureAddress(dest)
             return try dest.loadSettings()
         } catch {
