@@ -282,6 +282,33 @@ enum VMOps {
         }
     }
 
+    /// Attaches a disk served by an external NBD server (VM stopped); it shows
+    /// up in the guest after the VM's own disks at the next boot.
+    static func attachNBD(_ bundle: VMBundle, url: String, readOnly: Bool) throws {
+        guard let u = URL(string: url), ["nbd", "nbds", "nbd+unix", "nbds+unix"].contains(u.scheme ?? "") else {
+            throw MacVMError("expected nbd://HOST[:PORT]/EXPORT or nbd+unix:///EXPORT?socket=PATH, got \(url)")
+        }
+        try withLock(bundle, "settings") {
+            var s = try bundle.loadSettings()
+            var list = s.nbdDisks ?? []
+            guard !list.contains(where: { $0.url == url }) else { throw MacVMError("\(url) is already attached") }
+            list.append(NBDDiskRecord(url: url, readOnly: readOnly))
+            s.nbdDisks = list
+            try bundle.save(s)
+        }
+    }
+
+    static func detachNBD(_ bundle: VMBundle, url: String) throws {
+        try withLock(bundle, "settings") {
+            var s = try bundle.loadSettings()
+            let before = s.nbdDisks?.count ?? 0
+            s.nbdDisks = s.nbdDisks?.filter { $0.url != url }
+            guard (s.nbdDisks?.count ?? 0) < before else { throw MacVMError("\(url) is not attached") }
+            if s.nbdDisks?.isEmpty == true { s.nbdDisks = nil }
+            try bundle.save(s)
+        }
+    }
+
     /// Compacts every disk of a stopped VM (see QCOW2Image.compact).
     /// Guest-visible data and snapshots are unchanged, so a suspended VM can
     /// be compacted too.  Returns a summary.

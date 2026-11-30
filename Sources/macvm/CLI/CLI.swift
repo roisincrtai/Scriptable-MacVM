@@ -60,6 +60,10 @@ enum CLI {
                                              bridged; apply when no VM is running
       network reserve MAC IP [--name N] | unreserve MAC
                                              DHCP reservation (a VM's MAC sets that VM's address)
+      disk NAME attach URL [--ro] | detach URL
+                                         a disk from an external NBD server (nbd://HOST[:PORT]/EXPORT
+                                         or nbd+unix:///EXPORT?socket=PATH), after the VM's own
+                                         disks (VM stopped; next boot)
       disk NAME list | add GB | compact      qcow2 disks (add, compact: VM stopped); compact gives
                                              back host space of zeroed and freed clusters
       share NAME list | add N=PATH[:ro] | remove N
@@ -609,6 +613,18 @@ enum CLI {
                 let used = (try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
                 print("disk\(i).qcow2\t\(formatBytes(size))\t\(formatBytes(UInt64(used))) used\(i == 0 ? "\tboot" : "")")
             }
+            for d in settings.nbdDisks ?? [] { print("\(d.url)\tNBD\(d.readOnly ? "\t(ro)" : "")") }
+        case "attach":
+            let readOnly = p.flag("--ro")
+            let url = try p.required("URL")
+            try p.finish()
+            try VMOps.attachNBD(Library.bundle(name), url: url, readOnly: readOnly)
+            print("attached \(url)\(readOnly ? " (read-only)" : ""); it appears in the guest at the next boot")
+        case "detach":
+            let url = try p.required("URL")
+            try p.finish()
+            try VMOps.detachNBD(Library.bundle(name), url: url)
+            print("detached \(url)")
         case "add":
             guard let gb = Int(try p.required("GB")), gb > 0 else { throw MacVMError("disk add expects a size in GB") }
             try p.finish()
@@ -625,7 +641,7 @@ enum CLI {
                 print(try VMOps.compact(Library.bundle(name)))
             }
         default:
-            throw MacVMError("disk actions: list, add GB, compact")
+            throw MacVMError("disk actions: list, add GB, compact, attach URL [--ro], detach URL")
         }
     }
 

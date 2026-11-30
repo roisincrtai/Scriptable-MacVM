@@ -229,6 +229,21 @@ expected.
 - Look at the driver: `systemextensionsctl list`, `$M ioreg VM ClassName`,
   `log show --last 5m --predicate 'eventMessage CONTAINS "YourDriver"'` in the guest.
 
+### Give a guest a disk from an NBD server
+
+```bash
+$M disk VM attach nbd://127.0.0.1:10809/EXPORT      # VM stopped; [--ro] for read-only
+$M disk VM attach nbd://172.16.0.13:10809/EXPORT    # served by another guest
+$M disk VM list                                     # qcow2 disks, then NBD disks
+$M disk VM detach nbd://127.0.0.1:10809/EXPORT
+```
+
+The disk shows up at the next boot as an extra virtio disk after the VM's own
+disks. Virtualization.framework's NBD client runs on the host, so the URL is
+seen from the host: `127.0.0.1` for a server on the Mac, or another guest's
+NAT address. `nbd+unix:///EXPORT?socket=PATH` works too. The server must be
+running before the VM boots.
+
 ### A guest that stopped responding
 
 `$M stackshot VM -o hang.kcdata` and `$M ioreg VM CLASS` work even when the

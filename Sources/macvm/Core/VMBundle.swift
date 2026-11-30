@@ -19,6 +19,9 @@ struct VMSettings: Codable {
     var diskBytes: UInt64
     /// Sizes of any additional disks: disk1.qcow2, disk2.qcow2, …
     var extraDiskBytes: [UInt64]?
+    /// Disks served by an external NBD server (nbd://HOST[:PORT]/EXPORT or
+    /// nbd+unix:///EXPORT?socket=PATH), attached after the qcow2 disks.
+    var nbdDisks: [NBDDiskRecord]?
     /// Fixed MAC so the guest keeps its DHCP lease.
     var macAddress: String
     var displayWidth: Int = 1920
@@ -103,6 +106,11 @@ struct GuestAccount: Codable {
         var rng = SystemRandomNumberGenerator()
         return String((0..<20).map { _ in alphabet[Int(rng.next() % UInt64(alphabet.count))] })
     }
+}
+
+struct NBDDiskRecord: Codable, Hashable {
+    var url: String
+    var readOnly: Bool
 }
 
 struct ShareRecord: Codable, Hashable {
