@@ -178,6 +178,7 @@ enum VMOps {
             s.machineIdentifier = src.usesGenericPlatform ? VZGenericMachineIdentifier().dataRepresentation
                                               : VZMacMachineIdentifier().dataRepresentation
             s.snapshots = nil
+            s.extraDisks = nil          // its own disks only: none are part of a snapshot
             s.pendingHostname = host
             // Its own address (assigned below); only DNS carries over.
             s.network = PrivateNetworkConfig.load().newVMNetwork(dns: src.network?.dns)
@@ -243,6 +244,7 @@ enum VMOps {
             s.machineIdentifier = src.usesGenericPlatform ? VZGenericMachineIdentifier().dataRepresentation
                                               : VZMacMachineIdentifier().dataRepresentation
             s.snapshots = nil
+            s.extraDisks = nil          // its own disks only: none are part of a snapshot
             s.pendingHostname = host
             s.network = PrivateNetworkConfig.load().newVMNetwork(dns: src.network?.dns)
             s.diskBytes = sizes[0]
@@ -330,6 +332,8 @@ enum VMOps {
         if linked {
             try FileManager.default.removeItem(at: bundle.url)
         } else {
+            // Its file disks are deleted, not kept in the Trash with the rest.
+            try? FileManager.default.removeItem(at: bundle.extraDisksURL)
             try FileManager.default.trashItem(at: bundle.url, resultingItemURL: nil)
         }
     }

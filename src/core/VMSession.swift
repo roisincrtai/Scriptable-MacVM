@@ -111,6 +111,7 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
         var problem: String?
         do { try config.validateSaveRestoreSupport() } catch { problem = "\(error)" }
         if settings.disposable != nil { problem = "a disposable clone keeps no state" }
+        else if settings.ramDiskBytes > 0 { problem = "its RAM disks are emptied at every stop" }
 
         self.bundle = bundle
         self.settings = settings

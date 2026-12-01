@@ -10,9 +10,9 @@ enum DebugCommands {
             let dest = URL(fileURLWithPath: try p.required("DEST"))
             try p.finish()
             let d = Downloader(from: url, to: dest)
-            d.onProgress = { w, t in FileHandle.standardError.write("\rmacvm: \(w) / \(t)\u{1B}[K".data(using: .utf8)!) }
+            d.onProgress = { w, t in writeStderr("\rmacvm: \(w) / \(t)\u{1B}[K") }
             d.onFinish = { error in
-                FileHandle.standardError.write("\n".data(using: .utf8)!)
+                writeStderr("\n")
                 if let error { log("\(error)"); exit(1) }
                 print("downloaded \(dest.path)")
                 exit(0)

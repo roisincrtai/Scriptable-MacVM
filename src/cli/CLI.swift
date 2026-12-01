@@ -48,7 +48,7 @@ enum CLI {
                                              A VM with linked or disposable clones is refused
       machines [--json]                      every VM and snapshot: type (base, snapshot, clone,
                                              disposable clone), CPUs, disks, host space, state
-      cache [show] [--json] | cache set [--total SIZE] [--per-vm SIZE]
+      cache [show] [--json] | cache set [--total SIZE] [--per-vm SIZE] [--ram-disks SIZE] [--min-free SIZE]
                                              RAM for disposable clones' write caches: all of them
                                              together (default 4G) and each one (default 1G); beyond
                                              that, writes go to an unlinked temp file in lazy_cache/
@@ -91,7 +91,18 @@ enum CLI {
                                          (nbd://HOST[:PORT]/EXPORT or nbd+unix:///EXPORT?socket=PATH)
       disk NAME list | add GB | compact      qcow2 disks (add, compact: VM stopped); compact gives
                                              back host space of zeroed and freed clusters
-      share NAME list | add N=PATH[:ro] | remove N
+      disk NAME add-file SIZE [--name LABEL] | add-ram SIZE [--name LABEL] | remove LABEL
+                                             disks macvm makes and owns (VM stopped), attached last in
+                                             the order added, with LABEL as serial (Linux:
+                                             /dev/disk/by-id/virtio-LABEL).  file: a sparse raw image
+                                             in the VM folder, deleted by remove or with the VM; for a
+                                             disposable clone, created empty at each start and deleted
+                                             at stop.  ram: memory, allocated as written, emptied at
+                                             every stop; all RAM disks share a limit (cache set
+                                             --ram-disks, default a quarter of the host's memory, at
+                                             most half).  A file disk must leave 20 GB free on the
+                                             host volume, counting its full size (cache set --min-free)
+      share NAME list | add N=PATH[:ro] [--ro] | remove N
                                              host folders, mounted in the guest at
                                              "/Volumes/My Shared Files/N" (next boot)
       run NAME [--headless] [--recovery] [--resume SNAP] [--debug] [--share N=PATH[:ro]]…
@@ -296,10 +307,10 @@ enum CLI {
                 + (progress.detail.map { " — \($0)" } ?? "")
             if line != last {
                 last = line
-                FileHandle.standardError.write("\rmacvm: \(line)\u{1B}[K".data(using: .utf8)!)
+                writeStderr("\rmacvm: \(line)\u{1B}[K")
             }
             if progress.done {
-                FileHandle.standardError.write("\n".data(using: .utf8)!)
+                writeStderr("\n")
                 if let error = progress.error { throw MacVMError("install failed: \(error)") }
                 print("installed \(name); next: `macvm start \(name)` (Setup Assistant runs on first boot)")
                 return
@@ -329,10 +340,10 @@ enum CLI {
             let percent = Int(fraction * 100)
             if percent != lastPercent {
                 lastPercent = percent
-                FileHandle.standardError.write("\rmacvm: importing \(percent)%\u{1B}[K".data(using: .utf8)!)
+                writeStderr("\rmacvm: importing \(percent)%\u{1B}[K")
             }
         }
-        FileHandle.standardError.write("\n".data(using: .utf8)!)
+        writeStderr("\n")
         try PrivateNetwork.ensureAddress(bundle)
         let s = try bundle.loadSettings()
         print("imported \(name): \(s.os ?? "linux"), \(s.cpuCount) CPU, \(formatBytes(s.memoryBytes)) RAM, \(formatBytes(s.diskBytes)) disk")
@@ -357,17 +368,17 @@ enum CLI {
             case .downloading(let f, let detail): line = "download \(f.map { "\(Int($0 * 100))%" } ?? "") \(detail)"
             case .installing(let f): line = "install \(Int(f * 100))%"
             case .finished:
-                FileHandle.standardError.write("\n".data(using: .utf8)!)
+                writeStderr("\n")
                 print("installed \(name) at \(task.bundle.url.path)")
                 exit(0)
             case .failed(let message):
-                FileHandle.standardError.write("\n".data(using: .utf8)!)
+                writeStderr("\n")
                 log("install failed: \(message)")
                 exit(1)
             }
             if line != lastLine {
                 lastLine = line
-                FileHandle.standardError.write("\rmacvm: \(line)\u{1B}[K".data(using: .utf8)!)
+                writeStderr("\rmacvm: \(line)\u{1B}[K")
             }
         }
         DispatchQueue.main.async { task.start() }
@@ -547,25 +558,43 @@ enum CLI {
         case "set":
             if let t = try p.value("--total") { config.totalBytes = try parseSize(t) }
             if let v = try p.value("--per-vm") { config.perVMBytes = try parseSize(v) }
+            if let r = try p.value("--ram-disks") {
+                let v = try parseSize(r)
+                guard v <= ExtraDisks.maxLimit else {
+                    throw MacVMError("the RAM-disk limit can be at most half the host's memory (\(formatBytes(ExtraDisks.maxLimit)))")
+                }
+                config.ramDiskTotalBytes = v
+            }
+            if let m = try p.value("--min-free") { config.minFreeBytes = try parseSize(m) }
             try config.save()
         default:
-            throw MacVMError("cache actions: show, set [--total SIZE] [--per-vm SIZE]")
+            throw MacVMError("cache actions: show, set [--total SIZE] [--per-vm SIZE] [--ram-disks SIZE] [--min-free SIZE]")
         }
         let json = p.flag("--json")
         try p.finish()
         let shares = LazyCache.pool.shares()
         if json {
             struct Share: Codable { var owner: String; var pid: Int32; var bytes: Int }
-            struct Out: Codable { var totalBytes: UInt64; var perVMBytes: UInt64; var usedBytes: Int; var shares: [Share]; var directory: String }
+            struct Out: Codable {
+                var totalBytes: UInt64; var perVMBytes: UInt64; var usedBytes: Int; var shares: [Share]; var directory: String
+                var ramDiskLimitBytes: UInt64; var ramDiskUsedBytes: Int; var ramDiskShares: [Share]
+            }
+            let rd = ExtraDisks.pool.shares()
             return printJSON(Out(totalBytes: config.totalBytes, perVMBytes: config.perVMBytes,
                                  usedBytes: shares.reduce(0) { $0 + $1.bytes },
                                  shares: shares.map { Share(owner: $0.owner, pid: $0.pid, bytes: $0.bytes) },
-                                 directory: LazyCache.directory.path))
+                                 directory: LazyCache.directory.path,
+                                 ramDiskLimitBytes: ExtraDisks.limit, ramDiskUsedBytes: rd.reduce(0) { $0 + $1.bytes },
+                                 ramDiskShares: rd.map { Share(owner: $0.owner, pid: $0.pid, bytes: $0.bytes) }))
         }
         print("RAM for disposable clones: \(formatBytes(config.totalBytes)) in all, \(formatBytes(config.perVMBytes)) per VM")
         print("in use: \(formatBytes(UInt64(shares.reduce(0) { $0 + $1.bytes })))"
               + (shares.isEmpty ? "" : " (" + shares.map { "\($0.owner) \(formatBytes(UInt64($0.bytes)))" }.joined(separator: ", ") + ")"))
         print("spill files: \(LazyCache.directory.path) (unlinked as soon as created)")
+        let rd = ExtraDisks.pool.shares()
+        print("file disks must leave \(formatBytes(ExtraDisks.minFree)) free on the host volume")
+        print("RAM disks: \(formatBytes(UInt64(rd.reduce(0) { $0 + $1.bytes }))) of \(formatBytes(ExtraDisks.limit)) reserved"
+              + (rd.isEmpty ? "" : " (" + rd.map { "\($0.owner) \(formatBytes(UInt64($0.bytes)))" }.joined(separator: ", ") + ")"))
     }
 
     /// "4G", "512M", "1GiB", "1048576" → bytes.
@@ -656,7 +685,7 @@ enum CLI {
             try data.write(to: URL(fileURLWithPath: out))
             print("ioreg \(className): \(data.count) bytes → \(out)")
         } else {
-            FileHandle.standardOutput.write(data)
+            writeStdout(data)
         }
     }
 
@@ -783,15 +812,38 @@ enum CLI {
             try p.finish()
             let bundle = Library.bundle(name)
             let settings = try bundle.loadSettings()
+            // In the order the guest sees them (then a Linux guest's seed).
             for (i, size) in settings.diskSizes.enumerated() {
-                let url = bundle.diskURL(i)
-                let used = (try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
-                print("disk\(i).qcow2\t\(formatBytes(size))\t\(formatBytes(UInt64(used))) used\(i == 0 ? "\tboot" : "")")
+                if let d = settings.disposable {
+                    print("disk\(i)\tdisposable\t\(formatBytes(size))\t\(d.parent) › \(d.snapshot) + cache\(i == 0 ? "\tboot" : "")")
+                    continue
+                }
+                let url = bundle.storage(settings).diskURL(i)
+                let used = settings.linked == nil ? (try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0 : 0
+                print("disk\(i)\tqcow2\t\(formatBytes(size))\t\(settings.linked == nil ? formatBytes(UInt64(used)) + " used" : "linked")\(i == 0 ? "\tboot" : "")")
             }
             for d in settings.nbdDisks ?? [] {
                 let u = URL(string: d.url)
-                print(u?.isFileURL == true ? "\(u!.path)\timage\(d.readOnly ? "\t(ro)" : "")" : "\(d.url)\tNBD\(d.readOnly ? "\t(ro)" : "")")
+                print(u?.isFileURL == true ? "\(u!.path)\timage\(d.readOnly ? "\t(ro)" : "")" : "\(d.url)\tnbd\(d.readOnly ? "\t(ro)" : "")")
             }
+            for d in settings.extraDiskList {
+                let place = d.kind == .ram ? "memory, emptied at stop"
+                    : bundle.isDisposableClone ? "created at each start, deleted at stop" : bundle.extraDiskURL(d.label).path
+                print("\(d.label)\t\(d.kind.rawValue)\t\(formatBytes(d.bytes))\t\(place)")
+            }
+        case "add-file", "add-ram":
+            let size = try parseSize(try p.required("SIZE"))
+            let label = try p.value("--name")
+            try p.finish()
+            let (disk, note) = try ExtraDisks.add(Library.bundle(name), kind: action == "add-ram" ? .ram : .file, bytes: size, label: label)
+            if let note { log(note) }
+            print("added \(disk.kind.rawValue) disk \(disk.label) (\(formatBytes(disk.bytes))); in the guest from the next start"
+                  + " (Linux: /dev/disk/by-id/virtio-\(disk.label))")
+        case "remove", "rm":
+            let label = try p.required("LABEL")
+            try p.finish()
+            try ExtraDisks.remove(Library.bundle(name), label: label)
+            print("removed disk \(label)")
         case "attach":
             let readOnly = p.flag("--ro")
             let url = try p.required("URL")
@@ -819,7 +871,7 @@ enum CLI {
                 print(try VMOps.compact(Library.bundle(name)))
             }
         default:
-            throw MacVMError("disk actions: list, add GB, compact, attach URL [--ro], detach URL")
+            throw MacVMError("disk actions: list, add GB, add-file SIZE, add-ram SIZE, remove LABEL, compact, attach PATH|URL [--ro], detach PATH|URL")
         }
     }
 
@@ -833,7 +885,8 @@ enum CLI {
             if shares.isEmpty { print("no shares (plus the built-in read-only \(SharedFolder.toolsShareName))") }
             for s in shares { print("\(s.name)\t\(s.path)\(s.readOnly ? "\t(ro)" : "")") }
         case "add":
-            let spec = try p.required("N=PATH[:ro]")
+            var spec = try p.required("N=PATH[:ro]")
+            if p.flag("--ro"), !spec.hasSuffix(":ro") { spec += ":ro" }
             try p.finish()
             if AppClient.isAppRunning {
                 print(try app(AppRequest(cmd: .shareAdd, name: name, share: spec)).message ?? "ok")
@@ -1033,12 +1086,12 @@ enum CLI {
         guard let handle = try? FileHandle(forReadingFrom: url) else {
             throw MacVMError("no \(url.lastPathComponent) yet for \(bundle.name)")
         }
-        FileHandle.standardOutput.write(handle.readDataToEndOfFile())
+        writeStdout(handle.readDataToEndOfFile())
         guard follow else { return }
         while true {
             Thread.sleep(forTimeInterval: 0.5)
             let more = handle.readDataToEndOfFile()
-            if !more.isEmpty { FileHandle.standardOutput.write(more) }
+            if !more.isEmpty { writeStdout(more) }
         }
     }
 
@@ -1052,7 +1105,7 @@ enum CLI {
             while let frame = try channel.receive(Frame.self) {
                 switch frame.kind {
                 case .stdout: stdout.write(frame.data ?? Data())
-                case .stderr: FileHandle.standardError.write(frame.data ?? Data())
+                case .stderr: writeStderr(frame.data ?? Data())
                 case .exit: return frame.code ?? 0
                 case .error:
                     log(frame.message ?? "guest command failed")

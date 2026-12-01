@@ -12,6 +12,7 @@ struct HardwareView: View {
     @State private var display = AppDefaults.display
     @State private var cache = DisposableCacheConfig.load()
     @State private var cacheUsed = 0
+    @State private var ramDisksUsed = 0
     private let cacheTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     private var maxCPUs: Int { min(VZVirtualMachineConfiguration.maximumAllowedCPUCount, ProcessInfo.processInfo.processorCount) }
@@ -70,11 +71,29 @@ struct HardwareView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            Section {
+                Stepper("All RAM disks: \(cacheGB(cache.ramDiskTotalBytes ?? ExtraDisks.defaultLimit)) GB", value: Binding(
+                    get: { Int((cache.ramDiskTotalBytes ?? ExtraDisks.defaultLimit) >> 30) },
+                    set: { cache.ramDiskTotalBytes = UInt64(max(0, $0)) << 30; saveCache() }),
+                    in: 0...max(1, Int(ExtraDisks.maxLimit >> 30)))
+                LabeledContent("Reserved now", value: formatBytes(UInt64(ramDisksUsed)))
+                Stepper("File disks leave free on the host: \(cacheGB(cache.minFreeBytes ?? ExtraDisks.defaultMinFree)) GB", value: Binding(
+                    get: { Int((cache.minFreeBytes ?? ExtraDisks.defaultMinFree) >> 30) },
+                    set: { cache.minFreeBytes = UInt64(max(0, $0)) << 30; saveCache() }), in: 0...2000, step: 5)
+            } header: {
+                Text("Extra disks")
+            } footer: {
+                Text("A VM reserves the full size of its RAM disks when it starts and is refused if that does not fit "
+                     + "(at most half the host's memory); memory is used as the guest writes and freed when it stops. "
+                     + "A file disk is refused if, once full, it could leave less than this free on the host volume.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .navigationTitle("Hardware")
-        .onAppear { cacheUsed = LazyCache.pool.used() }
-        .onReceive(cacheTimer) { _ in cacheUsed = LazyCache.pool.used() }
+        .onAppear { cacheUsed = LazyCache.pool.used(); ramDisksUsed = ExtraDisks.pool.used() }
+        .onReceive(cacheTimer) { _ in cacheUsed = LazyCache.pool.used(); ramDisksUsed = ExtraDisks.pool.used() }
     }
 
     private func cacheGB(_ bytes: UInt64) -> String {

@@ -105,7 +105,7 @@ final class AppServer {
         case .start:
             c.note("automation: start\(r.recovery == true ? " (Recovery)" : "")\(r.snapshot.map { " resuming \($0)" } ?? "")")
             c.start(recovery: r.recovery ?? false, resumingSnapshot: r.snapshot, debug: r.debug ?? false) { error in
-                if let error { fail(error) } else { ok("\(name) started") }
+                if let error { fail(MacVMError(explainStartError(error, bundle: c.bundle))) } else { ok("\(name) started") }
             }
         case .stop:
             ok(c.stop(force: r.force ?? false))

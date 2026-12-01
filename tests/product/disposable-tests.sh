@@ -13,6 +13,8 @@
 #
 # Usage: MACVM=/path/to/macvm MACVM_HOME=/path/to/test-library BASE=base SNAP=clean \
 #            disposable-tests.sh [--only REGEX] [--big-mb N]
+# Data written stays small (well under 0.5 GB on the host at any time; RAM
+# shares of 64 MiB make the spill paths run with little data).
 #   RO_BASE=NAME  also run one disposable clone of NAME@$SNAP (NAME may be in use by
 #                 other VMs, e.g. linked clones) and check its image is only read
 # Several `macvm run` processes cannot share the private network (nor can a new
@@ -24,7 +26,7 @@ SNAP=${SNAP:?set SNAP to one of its snapshots}
 LIB=${MACVM_HOME:?set MACVM_HOME to a test library}
 export MACVM_HOME
 RO_BASE=${RO_BASE:-}
-ONLY=""; BIG_MB=2048
+ONLY=""; BIG_MB=160
 while [ $# -gt 0 ]; do
     case $1 in --only) ONLY=$2; shift ;; --big-mb) BIG_MB=$2; shift ;; esac; shift
 done
@@ -141,12 +143,12 @@ t_refusals_offline() {
 # ---------------------------------------------------------------- running
 
 t_first_run() {
-    M cache set --total 4G --per-vm 256M >/dev/null || return 1
+    M cache set --total 4G --per-vm 64M >/dev/null || return 1
     M set dt-a --memory 2 >/dev/null || return 1
     boot dt-a || return 1
     local i h; for i in $(seq 60); do h=$(g dt-a hostname 10); [ "$h" = "dt-a" ] && break; sleep 2; done
     [ "$h" = "dt-a" ] || { echo "guest hostname is '$h'"; return 1; }
-    [ "$(share_of dt-a)" = "$(mib 256)" ] || { echo "RAM share $(share_of dt-a)"; return 1; }
+    [ "$(share_of dt-a)" = "$(mib 64)" ] || { echo "RAM share $(share_of dt-a)"; return 1; }
     M machines --json | jq -e '.[] | select(.name == "dt-a") | .state == "running"' >/dev/null || { echo "table state not running"; return 1; }
     root_same || return 1
     [ -f "$CACHE/dt-a/nvram.bin" ] && [ -f "$CACHE/dt-a/.lock" ] || { echo "no runtime folder in lazy_cache: $(cache_names)"; return 1; }
@@ -156,7 +158,7 @@ t_first_run() {
     else
         g dt-a "ip -4 addr show enp0s1 | grep -q '$(ip_of dt-a)/'" || { echo "guest address is not $(ip_of dt-a)"; return 1; }
     fi
-    echo "booted; hostname dt-a, $net, RAM share 256 MiB; library root unchanged, runtime folder in lazy_cache"
+    echo "booted; hostname dt-a, $net, RAM share 64 MiB; library root unchanged, runtime folder in lazy_cache"
 }
 
 t_refusals_running() {
@@ -180,7 +182,7 @@ t_spill_big_file() {
     r2=$(g dt-a "echo 3 > /proc/sys/vm/drop_caches; sha256sum /root/big | cut -c1-64" 900)
     [ -n "$w" ] && [ "$w" = "$r1" ] && [ "$r1" = "$r2" ] || { echo "checksums differ: $w / $r1 / $r2"; return 1; }
     local spill; spill=$(lsof -a -p "$p" +L1 2>/dev/null | awk '/lazy_cache\/cache-/ {print $7}' | head -1)
-    echo "$BIG_MB MiB random file (share 256 MiB): sha256 same after 2 cold re-reads; spill file ${spill:-?} B, unlinked"
+    echo "$BIG_MB MiB random file (share 64 MiB): sha256 same after 2 cold re-reads; spill file ${spill:-?} B, unlinked"
 }
 
 t_guest_reboot() {
@@ -221,7 +223,7 @@ t_second_run_clean() {
 t_kill9_midwrite() {
     boot dt-a || return 1
     local p; p=$(pid_of dt-a)
-    g dt-a "echo k > /root/killmarker; sync; nohup dd if=/dev/urandom of=/root/k bs=1M count=1500 conv=fsync >/dev/null 2>&1 &" 20
+    g dt-a "echo k > /root/killmarker; sync; nohup dd if=/dev/urandom of=/root/k bs=1M count=128 conv=fsync >/dev/null 2>&1 &" 20
     sleep 12
     [ "$(unlinked_spill "$p")" -ge 1 ] || echo "(note: no spill yet at kill time)"
     kill -9 "$p"; wait_exit "$p" 20 || { echo "process survived kill -9"; return 1; }
@@ -236,7 +238,7 @@ t_kill9_midwrite() {
     [ ! -e "$CACHE/cache-$dead-stale1" ] || { echo "stale file not removed at start"; return 1; }
     [ "$(spill_names)" = "" ] || { echo "spill names: $(spill_names)"; return 1; }
     g dt-a "test ! -e /root/killmarker && test ! -e /root/k" || { echo "writes survived kill -9"; return 1; }
-    [ "$(share_of dt-a)" = "$(mib 256)" ] || { echo "share after restart: $(share_of dt-a)"; return 1; }
+    [ "$(share_of dt-a)" = "$(mib 64)" ] || { echo "share after restart: $(share_of dt-a)"; return 1; }
     halt dt-a || return 1
     [ "$(used)" = "0" ] || { echo "RAM still accounted: $(used)"; return 1; }
     [ -z "$(cache_names)" ] || { echo "left in lazy_cache: $(cache_names)"; return 1; }
@@ -258,31 +260,31 @@ t_error_exit() {
 }
 
 t_quota() {
-    M cache set --total 384M --per-vm 256M >/dev/null || return 1
+    M cache set --total 96M --per-vm 64M >/dev/null || return 1
     local v; for v in dt-a dt-b dt-c; do M set "$v" --memory 1 >/dev/null || return 1; done
     boot dt-a || return 1; boot dt-b || return 1; boot dt-c || return 1
     local a b c
     a=$(share_of dt-a); b=$(share_of dt-b); c=$(share_of dt-c)
-    [ "$a" = "$(mib 256)" ] && [ "$b" = "$(mib 128)" ] && [ "$c" = "0" ] || { echo "shares $a $b $c"; return 1; }
-    [ "$(used)" = "$(mib 384)" ] || { echo "used $(used)"; return 1; }
+    [ "$a" = "$(mib 64)" ] && [ "$b" = "$(mib 32)" ] && [ "$c" = "0" ] || { echo "shares $a $b $c"; return 1; }
+    [ "$(used)" = "$(mib 96)" ] || { echo "used $(used)"; return 1; }
     # dt-c has no RAM: everything it writes goes to its spill file.
-    local w r; w=$(g dt-c "dd if=/dev/urandom of=/root/f bs=1M count=300 status=none && sync && sha256sum /root/f | cut -c1-64" 600)
+    local w r; w=$(g dt-c "dd if=/dev/urandom of=/root/f bs=1M count=64 status=none && sync && sha256sum /root/f | cut -c1-64" 600)
     [ "$(unlinked_spill "$(pid_of dt-c)")" -ge 1 ] || { echo "dt-c has no spill file"; return 1; }
     r=$(g dt-c "echo 3 > /proc/sys/vm/drop_caches; sha256sum /root/f | cut -c1-64" 600)
     [ -n "$w" ] && [ "$w" = "$r" ] || { echo "spill-only checksum differs"; return 1; }
     # Stopping returns the share: the next start gets it.
     halt dt-b || return 1
-    [ "$(used)" = "$(mib 256)" ] || { echo "used after stopping dt-b: $(used)"; return 1; }
+    [ "$(used)" = "$(mib 64)" ] || { echo "used after stopping dt-b: $(used)"; return 1; }
     boot dt-d || return 1
-    [ "$(share_of dt-d)" = "$(mib 128)" ] || { echo "dt-d got $(share_of dt-d)"; return 1; }
+    [ "$(share_of dt-d)" = "$(mib 32)" ] || { echo "dt-d got $(share_of dt-d)"; return 1; }
     # kill -9 frees a share too, and accounting never goes negative.
     local p; p=$(pid_of dt-a); kill -9 "$p"; wait_exit "$p" 20
-    [ "$(used)" = "$(mib 128)" ] || { echo "used after kill -9 of dt-a: $(used)"; return 1; }
+    [ "$(used)" = "$(mib 32)" ] || { echo "used after kill -9 of dt-a: $(used)"; return 1; }
     halt dt-c; halt dt-d
     [ "$(used)" = "0" ] || { echo "used at the end: $(used)"; return 1; }
     [ -z "$(cache_names)" ] || { echo "left in lazy_cache: $(cache_names)"; return 1; }
     base_same || return 1
-    echo "384M total: 256M + 128M + 0 (spill-only, 300 MiB verified); stop and kill -9 return shares; ends at 0"
+    echo "96M total: 64M + 32M + 0 (spill-only, 64 MiB verified); stop and kill -9 return shares; ends at 0"
 }
 
 # A small volume for lazy_cache, to fill it.
@@ -299,18 +301,18 @@ full_volume_off() {     # also from cleanup (tests run in subshells): idempotent
 }
 
 t_disk_full() {
-    hdiutil create -size 160m -fs APFS -volname dtfull "$FULL_DMG" >/dev/null || return 1
+    hdiutil create -size 48m -fs APFS -volname dtfull "$FULL_DMG" >/dev/null || return 1
     mkdir -p "$FULL_MNT"; hdiutil attach "$FULL_DMG" -nobrowse -mountpoint "$FULL_MNT" >/dev/null || return 1
     rm -rf "$CACHE_MOVED"; [ -d "$CACHE" ] && mv "$CACHE" "$CACHE_MOVED"
     ln -s "$FULL_MNT" "$CACHE" || return 1
     cp -R "$CACHE_MOVED/clones" "$FULL_MNT/" || return 1      # the definitions live there too
-    M cache set --total 4G --per-vm 64M >/dev/null || return 1
+    M cache set --total 4G --per-vm 16M >/dev/null || return 1
     M set dt-a --memory 2 >/dev/null || return 1
     boot dt-a || return 1
     local p; p=$(pid_of dt-a)
     # Direct writes to the raw /boot partition (not used while running): each
     # failed write reaches dd itself instead of hanging in a filesystem.
-    local out; out=$(g dt-a "dd if=/dev/urandom of=/dev/vda16 bs=1M count=600 oflag=direct status=none 2>/tmp/dd.err; echo dd=\$?; head -c 80 /tmp/dd.err; echo; dmesg | grep -ciE 'I/O error'" 300)
+    local out; out=$(g dt-a "dd if=/dev/urandom of=/dev/vda16 bs=1M count=128 oflag=direct status=none 2>/tmp/dd.err; echo dd=\$?; head -c 80 /tmp/dd.err; echo; dmesg | grep -ciE 'I/O error'" 300)
     local ddrc errs; ddrc=$(echo "$out" | sed -n 's/^dd=//p'); errs=$(echo "$out" | tail -1)
     local hostErrs; hostErrs=$(grep -c "disk: NBD write" "$LOGS/dt-a.log")
     kill -0 "$p" 2>/dev/null || { echo "the VM process died"; return 1; }
@@ -328,7 +330,7 @@ t_disk_full() {
     [ "$(used)" = "0" ] || { echo "RAM still accounted: $(used)"; return 1; }
     base_same || return 1
     full_volume_off
-    echo "160 MB volume filled: dd in the guest failed with an I/O error ($(echo "$out" | sed -n 2p | cut -c1-40)), $errs kernel I/O errors, $hostErrs on the host; $after; volume free again (${freeKB} KB); base identical"
+    echo "48 MB volume filled: dd in the guest failed with an I/O error ($(echo "$out" | sed -n 2p | cut -c1-40)), $errs kernel I/O errors, $hostErrs on the host; $after; volume free again (${freeKB} KB); base identical"
 }
 
 t_ro_base() {
@@ -340,7 +342,7 @@ t_ro_base() {
     boot dt-ro || return 1
     local p; p=$(pid_of dt-ro)
     local modes; modes=$(lsof -a -p "$p" -Fa -- "$img" 2>/dev/null | grep '^a' | sort -u | tr '\n' ' ')
-    g dt-ro "dd if=/dev/urandom of=/root/w bs=1M count=200 status=none && sync" 300 || return 1
+    g dt-ro "dd if=/dev/urandom of=/root/w bs=1M count=32 status=none && sync" 300 || return 1
     halt dt-ro || return 1
     local after; after=$(M debug qcow2 info "$img" | grep " name=$SNAP ")
     M delete dt-ro >/dev/null || return 1

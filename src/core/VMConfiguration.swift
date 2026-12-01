@@ -44,7 +44,12 @@ struct SharedFolder: Hashable {
         let url = URL(fileURLWithPath: (record.path as NSString).expandingTildeInPath).standardizedFileURL
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
-            throw MacVMError("share \(record.name): \(url.path) is not a directory")
+            // zsh reads "$DIR:ro" as $DIR with the :r modifier plus "o".
+            var hint = ""
+            if url.path.hasSuffix("o"), FileManager.default.fileExists(atPath: String(url.path.dropLast())) {
+                hint = " (did the shell eat \":r\"? zsh reads $VAR:ro as a modifier: write \"${VAR}:ro\" or use --ro)"
+            }
+            throw MacVMError("share \(record.name): \(url.path) is not a directory\(hint)")
         }
         self.init(name: record.name, url: url, readOnly: record.readOnly)
     }
@@ -215,3 +220,21 @@ func bridgeableInterfaces() -> [(id: String, name: String)] {
 /// This build can attach VMs to a host interface (it has Apple's
 /// com.apple.vm.networking entitlement).
 var bridgingAvailable: Bool { !VZBridgedNetworkInterface.networkInterfaces.isEmpty }
+
+/// A start that failed because macOS allows only two macOS guests at once
+/// gets an explanation naming the macOS VMs that are running.
+func explainStartError(_ error: Error, bundle: VMBundle) -> String {
+    let ns = error as NSError
+    let limit = (ns.domain == VZErrorDomain && ns.code == VZError.Code.virtualMachineLimitExceeded.rawValue)
+        || "\(error)".contains("maximum supported number of active virtual machines")
+    guard limit else { return "\(error)" }
+    let running = Library.all(in: bundle.libraryRoot).filter { b in
+        b.name != bundle.name && BundleLock.holder(b) != nil && (try? b.loadSettings())?.usesGenericPlatform == false
+    }.map { b -> String in
+        let h = BundleLock.holder(b)
+        return h.map { "\(b.name) (\($0.purpose == "run" ? "pid \($0.pid)" : $0.purpose))" } ?? b.name
+    }
+    return "macOS runs at most 2 macOS guests at a time"
+        + (running.isEmpty ? " (other processes or libraries may be running them)" : "; running now: " + running.joined(separator: ", "))
+        + ". Stop one first. (\(error))"
+}

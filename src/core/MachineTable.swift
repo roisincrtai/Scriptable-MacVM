@@ -52,7 +52,7 @@ enum MachineTable {
             let origin = s?.origin
             out.append(Row(id: b.url.path, order: out.count + 1, name: b.name,
                            type: s?.disposable != nil ? "disposable clone" : s?.linked != nil ? "linked clone" : "base",
-                           cpus: s?.cpuCount, disks: s.map { $0.diskSizes.count + ($0.nbdDisks?.count ?? 0) },
+                           cpus: s?.cpuCount, disks: s.map { $0.guestDiskCount },
                            storageBytes: size(b.footprintURLs), state: state(b),
                            parent: origin?.parent, snapshot: origin?.snapshot))
             let snaps = (s?.snapshots ?? []).sorted { $0.created < $1.created }

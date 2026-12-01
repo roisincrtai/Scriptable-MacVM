@@ -13,6 +13,8 @@ final class DiskSet {
     let disposable: DisposableStorage?
     /// Disks from external NBD servers, attached after the qcow2 disks.
     let external: [NBDDiskRecord]
+    /// File and RAM disks macvm owns, attached last.
+    let extra: ExtraDiskSet
     private let server: NBDServer
     private let diskCount: Int
     private let clientEvents = NBDClientEvents()
@@ -37,10 +39,18 @@ final class DiskSet {
         }
         self.external = settings.nbdDisks ?? []
         let diskCount = exports.count
+        let extra: ExtraDiskSet
+        do { extra = try ExtraDiskSet(bundle: bundle, settings: settings) } catch {
+            disposable?.close()
+            throw error
+        }
+        for (label, r) in extra.ram { exports[ExtraDiskSet.exportName(label)] = r }
+        self.extra = extra
         server = NBDServer(path: bundle.nbdSocketPath, exports: exports, defaultExport: "disk0")
         self.diskCount = diskCount
         do { try server.start() } catch {
             disposable?.close()
+            extra.close()
             throw error
         }
     }
@@ -74,7 +84,7 @@ final class DiskSet {
                 url: url, timeout: 10, isForcedReadOnly: d.readOnly, synchronizationMode: .full)
             return VZVirtioBlockDeviceConfiguration(attachment: attachment)
         }
-        return own + ext
+        return own + ext + (try extra.storageDevices(server: server, events: clientEvents))
     }
 
     func flush() throws {
@@ -86,6 +96,7 @@ final class DiskSet {
         server.stop()
         for img in images { try? img.flush() }
         disposable?.close()
+        extra.close()
     }
 }
 

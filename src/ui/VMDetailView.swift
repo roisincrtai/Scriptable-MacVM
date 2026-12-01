@@ -13,6 +13,9 @@ struct VMDetailView: View {
     @State private var confirmTakeControl = false
     @State private var confirmDiscard = false
     @State private var confirmCompact = false
+    @State private var addExtraKind: ExtraDisk.Kind?
+    @State private var confirmRemoveExtra: String?
+    @State private var extraError: String?
     @State private var customDisplay = false
     @State private var customWidth = 1920
     @State private var customHeight = 1200
@@ -108,6 +111,20 @@ struct VMDetailView: View {
             Button("Compact") { controller.compact() }
         } message: {
             Text("Gives back host space taken by zeroed and freed blocks. The guest's data and snapshots are unchanged. This reads every used block and can take a few minutes.")
+        }
+        .sheet(item: $addExtraKind) { kind in
+            AddExtraDiskSheet(kind: kind) { bytes, label in
+                do { try controller.addExtraDisk(kind: kind, bytes: bytes, label: label); extraError = nil } catch { extraError = "\(error)" }
+            }
+        }
+        .confirmationDialog("Remove disk \"\(confirmRemoveExtra ?? "")\"?", isPresented: binding($confirmRemoveExtra)) {
+            Button("Remove Disk", role: .destructive) {
+                if let label = confirmRemoveExtra {
+                    do { try controller.removeExtraDisk(label); extraError = nil } catch { extraError = "\(error)" }
+                }
+            }
+        } message: {
+            Text("A file disk's image is deleted with it. This cannot be undone.")
         }
         .sheet(isPresented: $customDisplay) {
             VStack(alignment: .leading, spacing: 12) {
@@ -292,6 +309,31 @@ struct VMDetailView: View {
             } else {
                 LabeledContent("Host space used", value: formatBytes(controller.bundle.diskAllocatedBytes ?? 0))
             }
+            ForEach(controller.settings?.nbdDisks ?? [], id: \.url) { d in
+                let u = URL(string: d.url)
+                LabeledContent(u?.isFileURL == true ? "image" : "NBD",
+                               value: (u?.isFileURL == true ? u!.path : d.url) + (d.readOnly ? " (read-only)" : ""))
+            }
+            ForEach(controller.settings?.extraDiskList ?? [], id: \.label) { d in
+                HStack {
+                    LabeledContent(d.label, value: formatBytes(d.bytes) + (d.kind == .ram ? " RAM disk, emptied at every stop"
+                        : controller.bundle.isDisposableClone ? " file disk, new and empty at every start" : " file disk"))
+                    Button { confirmRemoveExtra = d.label } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless)
+                        .disabled(!controller.canEditHardware)
+                        .help("Remove this disk (VM stopped)")
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Add File Disk…") { addExtraKind = .file }
+                    .disabled(!controller.canEditHardware)
+                    .help("A sparse raw image macvm owns, seen by the guest as a real disk")
+                Button("Add RAM Disk…") { addExtraKind = .ram }
+                    .disabled(!controller.canEditHardware)
+                    .help("A disk in memory, emptied at every stop")
+            }
+            if let extraError { Text(extraError).font(.caption).foregroundStyle(.red) }
             HStack {
                 Stepper("New disk: \(newDiskGB) GB", value: $newDiskGB, in: 1...2000, step: newDiskGB < 10 ? 1 : 10)
                 Button("Add Disk") { _ = try? controller.addDisk(gigabytes: newDiskGB) }
@@ -565,5 +607,41 @@ private extension Array where Element: Hashable {
     func uniqued() -> [Element] {
         var seen = Set<Element>()
         return filter { seen.insert($0).inserted }
+    }
+}
+
+/// Size and label of a new file or RAM disk.
+private struct AddExtraDiskSheet: View {
+    let kind: ExtraDisk.Kind
+    let onAdd: (UInt64, String?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var size = "8G"
+    @State private var label = ""
+
+    private var bytes: UInt64? { (try? CLI.parseSize(size)).flatMap { $0 > 0 && $0 % 512 == 0 ? $0 : nil } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(kind == .ram ? "Add RAM Disk" : "Add File Disk").font(.headline)
+            Text(kind == .ram
+                 ? "Served from memory as the guest writes; emptied at every stop. All RAM disks share one limit (Hardware)."
+                 : "A sparse raw image macvm owns. A disposable clone's is new and empty at every start.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TextField("Size", text: $size, prompt: Text("e.g. 8G, 512M")).textFieldStyle(.roundedBorder)
+            TextField("Label", text: $label, prompt: Text("automatic (\(kind.rawValue)1, …); the guest's serial number"))
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Add") {
+                    if let bytes { onAdd(bytes, label.isEmpty ? nil : label) }
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(bytes == nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
     }
 }

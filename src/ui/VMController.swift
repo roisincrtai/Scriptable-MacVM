@@ -240,7 +240,7 @@ final class VMController: NSObject, ObservableObject, Identifiable {
             let done: (Error?) -> Void = { [weak self] error in
                 guard let self else { return }
                 if let error {
-                    self.note("start failed: \(error)", error: true)
+                    self.note("start failed: \(explainStartError(error, bundle: self.bundle))", error: true)
                     self.display?.close()
                     self.display = nil
                     self.session = nil
@@ -564,6 +564,21 @@ final class VMController: NSObject, ObservableObject, Identifiable {
         note("added disk\(index).qcow2 (\(gigabytes) GB)")
         reload()
         return index
+    }
+
+    func addExtraDisk(kind: ExtraDisk.Kind, bytes: UInt64, label: String?) throws {
+        guard session == nil else { throw MacVMError("stop \(name) first") }
+        let (disk, warning) = try ExtraDisks.add(bundle, kind: kind, bytes: bytes, label: label)
+        note("added \(disk.kind.rawValue) disk \(disk.label) (\(formatBytes(disk.bytes)))")
+        if let warning { note(warning, error: true) }
+        reload()
+    }
+
+    func removeExtraDisk(_ label: String) throws {
+        guard session == nil else { throw MacVMError("stop \(name) first") }
+        try ExtraDisks.remove(bundle, label: label)
+        note("removed disk \(label)")
+        reload()
     }
 
     func addShare(spec: String) throws -> String {

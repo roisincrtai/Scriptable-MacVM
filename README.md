@@ -92,7 +92,7 @@ $M set dev --display 2560x1600          # also applies to a running guest
 $M set dev --ip 172.16.0.20             # its fixed address on the private network
 $M disk dev add 64
 $M disk dev compact                     # VM stopped: give back host space
-$M share dev add src=~/src:ro           # "/Volumes/My Shared Files/src" from the next boot
+$M share dev add src=~/src:ro           # "/Volumes/My Shared Files/src" from the next boot (or --ro; zsh: "${D}:ro")
 $M snapshot dev save clean              # VM stopped: disks + NVRAM
 $M snapshot dev save before --live      # VM running: memory included
 $M snapshot dev restore clean
@@ -111,6 +111,9 @@ $M network forward add dev 445 --host-port 1445 --note smb   # host 127.0.0.1:14
 $M network forward add dev 5000-5010 --bind 0.0.0.0 --udp
 $M network forward list | remove 1445
 $M disk dev attach ~/disks/d0.img          # a raw image file (mkfile -n 2g ...) as an extra disk
+$M disk dev add-file 8G --name zpool0      # a sparse image macvm owns, guest serial "zpool0"
+$M disk dev add-ram 2G --name zil          # a disk in memory, emptied at every stop
+$M disk dev list; $M disk dev remove zpool0
 echo "$PASSWORD" | $M account dev set admin   # guest account macvm logs in with
 ```
 
@@ -153,6 +156,34 @@ at most 1 GB each; Hardware page or `cache set`) is shared by every macvm
 process; a clone started when it is used up runs on the file alone.
 While a disposable clone exists, its snapshot cannot be deleted or
 replaced; it cannot itself be snapshotted, suspended or given disks.
+
+### Extra disks
+
+For testing storage software against real block devices, a VM can get
+disks that macvm makes and owns (VM stopped; next start), besides its qcow2
+disks and attached image files / NBD disks:
+
+* **file** (`disk add-file SIZE`): a sparse raw image in the VM folder
+  (`extra-disks/LABEL.img`), attached directly. `disk remove` or deleting the
+  VM deletes it. A disposable clone records only the size and label: its file
+  is created empty in `lazy_cache/<name>/` at every start and deleted when it
+  stops (or, after a crash, at the next start of a disposable clone).
+  A file disk is refused if, once full, it could leave less than 20 GB free
+  on the host volume (counting the VM's other file disks; `cache set
+  --min-free`).
+* **ram** (`disk add-ram SIZE`): served from memory by the VM's own NBD
+  server; memory is taken as the guest writes, trim gives it back, and the
+  contents are lost at every stop (a reboot inside the guest keeps them).
+  A VM reserves the full size of its RAM disks when it starts and is refused
+  if all RAM disks together would exceed the limit (default a quarter of the
+  host's memory, at most half; Hardware page or `cache set --ram-disks`). A VM with RAM disks
+  cannot be suspended or live-snapshotted.
+
+The guest sees them after the VM's own disks and attached disks, in the
+order added (then a Linux guest's seed), each with its label as serial
+number: on Linux, `/dev/disk/by-id/virtio-LABEL`. Labels are 1–20 letters,
+digits, `.`, `_` or `-`. Clones do not inherit them, and snapshots do not
+include file disks.
 
 ### Network
 
@@ -304,6 +335,7 @@ $M debug qcow2 selftest /tmp/q --rounds 600      # random I/O and snapshots agai
 $M debug qcow2 check FILE
 MACVM=$M BASE=dev SNAP=clean tests/product/macvm-tests.sh [--offline]
 MACVM=$M MACVM_HOME=/tmp/lib BASE=lin SNAP=clean tests/product/disposable-tests.sh
+MACVM=$M MACVM_HOME=/tmp/lib DBASE=lin LBASE=lin-copy SNAP=clean tests/product/extra-disks.sh
 ```
 
 `tests/product/macvm-tests.sh` tests the product through the CLI: linked
@@ -312,6 +344,10 @@ delete, network settings, reservations and the global mode, guest accounts;
 and, booting linked clones of `BASE`: DHCP, NAT and computer name, two VMs on
 the private network, pause/resume and suspend/resume timing, live snapshots,
 concurrent writes into the shared image, and the image check afterwards.
+`tests/product/extra-disks.sh` runs a disposable and a linked clone with
+file and RAM disks: guest order and serials, data patterns, a guest reboot,
+what is kept or emptied at stop, deletion of image files (stop, kill -9 and
+stale cleanup, `disk remove`, VM delete), the RAM-disk limit and refusals.
 `tests/product/disposable-tests.sh` boots disposable clones of a Linux VM
 with `macvm run` in a test library and checks that the base's files stay
 byte-identical (heavy writes, kill -9 mid-write, a full `lazy_cache`

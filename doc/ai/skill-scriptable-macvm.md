@@ -39,6 +39,11 @@ Everything below is a `macvm` command. Get the authoritative syntax with
   RAM/temp-file cache and are dropped when it stops, so every run starts from
   the snapshot. Good for throwaway test runs; nothing to clean up but the VM
   entry (`$M delete tmp`). It cannot be snapshotted or suspended.
+- **Extra disks for storage tests** (VM stopped): `$M disk VM add-file 8G --name d0`
+  (sparse image macvm owns) or `$M disk VM add-ram 2G --name r0` (in memory,
+  emptied at every stop). The guest sees them after its own disks, in order,
+  with the label as serial (Linux: `/dev/disk/by-id/virtio-d0`). A disposable
+  clone's file disks are created empty at each start and deleted at stop.
 - **A clone is a separate machine:** new machine identifier (serial number,
   platform UUID), new MAC, its own private IP, its own computer name.
 - **A clone boots afresh** (the base's live memory state belongs to the base's

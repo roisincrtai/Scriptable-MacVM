@@ -28,7 +28,10 @@ let logQueue = DispatchQueue(label: "macvm.agent.log")
 func log(_ message: String) {
     let stamp = ISO8601DateFormatter().string(from: Date())
     let line = "\(stamp) \(message)\n".data(using: .utf8)!
-    logQueue.async { FileHandle.standardError.write(line) }
+    logQueue.async {
+        // write(2), not FileHandle.write: a closed stderr must not abort the agent.
+        line.withUnsafeBytes { raw in if let b = raw.baseAddress { _ = Darwin.write(STDERR_FILENO, b, raw.count) } }
+    }
 }
 
 // MARK: - stackshot (libsystem_kernel; the API spindump and tailspin use)

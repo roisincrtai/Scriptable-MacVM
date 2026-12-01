@@ -80,7 +80,7 @@ final class CLIRunner: NSObject {
 
         let started: (Error?) -> Void = { error in
             if let error {
-                log("start failed: \(error)")
+                log("start failed: \(explainStartError(error, bundle: self.bundle))")
                 exit(1)
             }
             self.printHints(session)

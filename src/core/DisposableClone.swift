@@ -39,6 +39,10 @@ extension VMSettings {
 struct DisposableCacheConfig: Codable, Equatable {
     var totalBytes: UInt64 = 4 << 30
     var perVMBytes: UInt64 = 1 << 30
+    /// All RAM disks of all VMs together (nil: half the host's memory).
+    var ramDiskTotalBytes: UInt64?
+    /// Free space file disks must leave on the host volume (nil: 20 GB).
+    var minFreeBytes: UInt64?
 
     static var url: URL { Library.root.appendingPathComponent("cache.yaml") }
 

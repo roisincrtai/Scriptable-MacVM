@@ -22,6 +22,9 @@ struct VMSettings: Codable {
     /// Disks served by an external NBD server (nbd://HOST[:PORT]/EXPORT or
     /// nbd+unix:///EXPORT?socket=PATH), attached after the qcow2 disks.
     var nbdDisks: [NBDDiskRecord]?
+    /// File and RAM disks macvm makes for this VM (ExtraDisks.swift),
+    /// attached after the NBD disks, in this order.
+    var extraDisks: [ExtraDisk]?
     /// Fixed MAC so the guest keeps its DHCP lease.
     var macAddress: String
     var displayWidth: Int = 1920
@@ -395,5 +398,27 @@ func formatBytes(_ bytes: UInt64) -> String {
 }
 
 func log(_ message: String) {
-    FileHandle.standardError.write(("macvm: " + message + "\n").data(using: .utf8)!)
+    writeStderr("macvm: " + message + "\n")
 }
+
+/// Writes to a standard stream without ever taking the process down.
+/// FileHandle.write(_:) raises an Objective-C exception when the reader has
+/// gone away (EPIPE, e.g. output piped to `head`, or a closed terminal),
+/// which aborts the process -- and a `macvm run` process with it, killing
+/// its VM.  Plain write(2) just returns an error, which is ignored here.
+func writeFD(_ fd: Int32, _ data: Data) {
+    data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+        guard var p = raw.baseAddress else { return }
+        var left = raw.count
+        while left > 0 {
+            let n = Darwin.write(fd, p, left)
+            if n > 0 { p += n; left -= n; continue }
+            if n < 0 && errno == EINTR { continue }
+            return   // EPIPE or any other error: drop the output
+        }
+    }
+}
+
+func writeStderr(_ data: Data) { writeFD(STDERR_FILENO, data) }
+func writeStderr(_ text: String) { writeFD(STDERR_FILENO, Data(text.utf8)) }
+func writeStdout(_ data: Data) { writeFD(STDOUT_FILENO, data) }
