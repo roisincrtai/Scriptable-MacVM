@@ -25,7 +25,7 @@ enum MachineTable {
         var icon: String {
             switch type {
             case "disposable clone": return "flame"
-            case "clone": return "link"
+            case "linked clone": return "link"
             case "snapshot": return state.contains("live") ? "camera.fill" : "camera"
             default: return "desktopcomputer"
             }
@@ -51,7 +51,7 @@ enum MachineTable {
             let s = settings[b.name] ?? nil
             let origin = s?.origin
             out.append(Row(id: b.url.path, order: out.count + 1, name: b.name,
-                           type: s?.disposable != nil ? "disposable clone" : s?.linked != nil ? "clone" : "base",
+                           type: s?.disposable != nil ? "disposable clone" : s?.linked != nil ? "linked clone" : "base",
                            cpus: s?.cpuCount, disks: s.map { $0.diskSizes.count + ($0.nbdDisks?.count ?? 0) },
                            storageBytes: size(b.footprintURLs), state: state(b),
                            parent: origin?.parent, snapshot: origin?.snapshot))

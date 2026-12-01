@@ -396,9 +396,21 @@ enum VMOps {
 
     /// Attaches a disk served by an external NBD server (VM stopped); it shows
     /// up in the guest after the VM's own disks at the next boot.
-    static func attachNBD(_ bundle: VMBundle, url: String, readOnly: Bool) throws {
-        guard let u = URL(string: url), ["nbd", "nbds", "nbd+unix", "nbds+unix"].contains(u.scheme ?? "") else {
-            throw MacVMError("expected nbd://HOST[:PORT]/EXPORT or nbd+unix:///EXPORT?socket=PATH, got \(url)")
+    static func attachNBD(_ bundle: VMBundle, url urlIn: String, readOnly: Bool) throws {
+        var url = urlIn
+        if url.hasPrefix("/") || url.hasPrefix("~") || url.hasPrefix(".") {
+            // A raw disk image on the host: attached directly as a file.
+            let path = URL(fileURLWithPath: (url as NSString).expandingTildeInPath).standardizedFileURL
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path.path, isDirectory: &isDir), !isDir.boolValue else {
+                throw MacVMError("\(path.path) is not a file (create one with mkfile -n SIZE PATH)")
+            }
+            let size = (try? FileManager.default.attributesOfItem(atPath: path.path)[.size] as? UInt64) ?? 0
+            guard size > 0, size % 512 == 0 else { throw MacVMError("\(path.path): size must be a non-zero multiple of 512") }
+            url = path.absoluteString
+        }
+        guard let u = URL(string: url), ["nbd", "nbds", "nbd+unix", "nbds+unix", "file"].contains(u.scheme ?? "") else {
+            throw MacVMError("expected a raw image file path, nbd://HOST[:PORT]/EXPORT or nbd+unix:///EXPORT?socket=PATH, got \(url)")
         }
         try withLock(bundle, "settings") {
             var s = try bundle.loadSettings()
@@ -410,7 +422,9 @@ enum VMOps {
         }
     }
 
-    static func detachNBD(_ bundle: VMBundle, url: String) throws {
+    static func detachNBD(_ bundle: VMBundle, url urlIn: String) throws {
+        let url = urlIn.hasPrefix("/") || urlIn.hasPrefix("~")
+            ? URL(fileURLWithPath: (urlIn as NSString).expandingTildeInPath).standardizedFileURL.absoluteString : urlIn
         try withLock(bundle, "settings") {
             var s = try bundle.loadSettings()
             let before = s.nbdDisks?.count ?? 0

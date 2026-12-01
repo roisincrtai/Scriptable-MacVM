@@ -143,6 +143,7 @@ private struct VMTreeNode: View {
                 if controller.canStart {
                     Button("Start") { controller.start() }
                 } else if controller.isRunningHere {
+                    Button("Show Window") { controller.showDisplay() }
                     Button("Shut Down") { controller.stop() }
                 }
                 Divider()

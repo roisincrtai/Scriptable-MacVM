@@ -42,6 +42,9 @@ struct MachinesOverview: View {
             .contextMenu(forSelectionType: String.self) { ids in
                 if let id = ids.first, ids.count == 1 {
                     Button("Open") { library.selection = id }
+                    if let c = library.controller(id), c.isRunningHere {
+                        Button("Show Window") { c.showDisplay() }
+                    }
                 }
             } primaryAction: { ids in
                 if let id = ids.first { library.selection = id }

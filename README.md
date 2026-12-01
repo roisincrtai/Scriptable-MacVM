@@ -110,6 +110,7 @@ $M network reserve aa:bb:cc:dd:ee:ff 172.16.0.50 --name printer
 $M network forward add dev 445 --host-port 1445 --note smb   # host 127.0.0.1:1445 → dev:445
 $M network forward add dev 5000-5010 --bind 0.0.0.0 --udp
 $M network forward list | remove 1445
+$M disk dev attach ~/disks/d0.img          # a raw image file (mkfile -n 2g ...) as an extra disk
 echo "$PASSWORD" | $M account dev set admin   # guest account macvm logs in with
 ```
 

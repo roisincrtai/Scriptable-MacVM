@@ -63,6 +63,13 @@ final class DiskSet {
         }
         let ext: [VZStorageDeviceConfiguration] = try external.map { d in
             guard let url = URL(string: d.url) else { throw MacVMError("bad NBD URL \(d.url)") }
+            if url.isFileURL {
+                // A raw image file on the host, attached directly (no server).
+                guard FileManager.default.fileExists(atPath: url.path) else { throw MacVMError("disk image \(url.path) is missing") }
+                let attachment = try VZDiskImageStorageDeviceAttachment(
+                    url: url, readOnly: d.readOnly, cachingMode: .uncached, synchronizationMode: .full)
+                return VZVirtioBlockDeviceConfiguration(attachment: attachment)
+            }
             let attachment = try VZNetworkBlockDeviceStorageDeviceAttachment(
                 url: url, timeout: 10, isForcedReadOnly: d.readOnly, synchronizationMode: .full)
             return VZVirtioBlockDeviceConfiguration(attachment: attachment)

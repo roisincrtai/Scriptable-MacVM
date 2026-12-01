@@ -84,10 +84,11 @@ enum CLI {
                                          0.0.0.0 (reachable from other machines); applies at once
       network forward remove HOSTPORT [--udp] | list
                                              DHCP reservation (a VM's MAC sets that VM's address)
-      disk NAME attach URL [--ro] | detach URL
-                                         a disk from an external NBD server (nbd://HOST[:PORT]/EXPORT
-                                         or nbd+unix:///EXPORT?socket=PATH), after the VM's own
-                                         disks (VM stopped; next boot)
+      disk NAME attach PATH|URL [--ro] | detach PATH|URL
+                                         an extra disk after the VM's own disks (VM stopped; next
+                                         boot): a raw image file on the host (mkfile -n 2g PATH),
+                                         attached directly, or a disk from an external NBD server
+                                         (nbd://HOST[:PORT]/EXPORT or nbd+unix:///EXPORT?socket=PATH)
       disk NAME list | add GB | compact      qcow2 disks (add, compact: VM stopped); compact gives
                                              back host space of zeroed and freed clusters
       share NAME list | add N=PATH[:ro] | remove N
@@ -787,7 +788,10 @@ enum CLI {
                 let used = (try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
                 print("disk\(i).qcow2\t\(formatBytes(size))\t\(formatBytes(UInt64(used))) used\(i == 0 ? "\tboot" : "")")
             }
-            for d in settings.nbdDisks ?? [] { print("\(d.url)\tNBD\(d.readOnly ? "\t(ro)" : "")") }
+            for d in settings.nbdDisks ?? [] {
+                let u = URL(string: d.url)
+                print(u?.isFileURL == true ? "\(u!.path)\timage\(d.readOnly ? "\t(ro)" : "")" : "\(d.url)\tNBD\(d.readOnly ? "\t(ro)" : "")")
+            }
         case "attach":
             let readOnly = p.flag("--ro")
             let url = try p.required("URL")
