@@ -89,6 +89,7 @@ struct NetworkView: View {
     @State private var fwUDP = false
     @State private var fwTick = 0
     @State private var fwSelection = Set<String>()
+    @State private var fwNote = ""
     private let bridges = bridgeableInterfaces()
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
@@ -195,6 +196,7 @@ struct NetworkView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Table(forwards, selection: $fwSelection) {
+                        TableColumn("Note") { f in Text(f.note ?? "") }.width(min: 60, ideal: 90)
                         TableColumn("Protocol") { f in Text(f.protocolName.uppercased()) }.width(min: 50, ideal: 60)
                         TableColumn("Host ports") { f in Text(f.hostText).font(.system(.body, design: .monospaced)) }.width(min: 110, ideal: 120)
                         TableColumn("Target") { f in Text(f.vm) }.width(min: 80, ideal: 110)
@@ -229,6 +231,7 @@ struct NetworkView: View {
                     .pickerStyle(.segmented)
                 TextField("Guest ports", text: $fwGuest, prompt: Text("445 or 5000-5010"))
                 TextField("Host ports", text: $fwHost, prompt: Text(fwGuest.isEmpty ? "same as the guest ports" : fwGuest))
+                TextField("Note", text: $fwNote, prompt: Text("ssh, smb, iscsi, ..."))
                 Toggle("Reachable from other machines", isOn: $fwAll)
                     .help("Off: only this Mac can connect (127.0.0.1). On: every interface (0.0.0.0).")
                 HStack {
@@ -244,10 +247,11 @@ struct NetworkView: View {
                             }
                             return try PortForwarder.add(.init(vm: fwVM.trimmingCharacters(in: .whitespaces), guestPort: guest, hostPort: host,
                                                                count: count == 1 ? nil : count,
-                                                               bind: fwAll ? "0.0.0.0" : nil, proto: fwUDP ? "udp" : nil))
+                                                               bind: fwAll ? "0.0.0.0" : nil, proto: fwUDP ? "udp" : nil,
+                                                               note: fwNote.trimmingCharacters(in: .whitespaces).isEmpty ? nil : fwNote.trimmingCharacters(in: .whitespaces)))
                         }
                         loaded = PrivateNetworkConfig.load()
-                        fwGuest = ""; fwHost = ""
+                        fwGuest = ""; fwHost = ""; fwNote = ""
                     }
                     .disabled(fwVM.trimmingCharacters(in: .whitespaces).isEmpty || fwGuest.isEmpty)
                 }

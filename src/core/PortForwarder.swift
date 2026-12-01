@@ -216,6 +216,8 @@ extension PrivateNetworkConfig {
         var bind: String?
         /// "tcp" (default) or "udp".
         var proto: String?
+        /// Free text describing the forward ("ssh", "smb", ...).
+        var note: String?
 
         var ports: Int { max(count ?? 1, 1) }
         var hostRange: ClosedRange<Int> { hostPort...(hostPort + ports - 1) }
@@ -228,11 +230,13 @@ extension PrivateNetworkConfig {
         static func text(_ r: ClosedRange<Int>) -> String { r.count == 1 ? "\(r.lowerBound)" : "\(r.lowerBound)-\(r.upperBound)" }
         var hostText: String { Self.text(hostRange) }
         var guestText: String { Self.text(guestRange) }
-        var summary: String { "\(protocolName) \(bindAddress):\(hostText) \u{2192} \(vm):\(guestText)" }
+        var summary: String {
+            "\(protocolName) \(bindAddress):\(hostText) \u{2192} \(vm):\(guestText)" + (note.map { " (\($0))" } ?? "")
+        }
         /// One single-port forward per port of the range.
         var singles: [Forward] {
             (0..<ports).map { i in
-                Forward(vm: vm, guestPort: guestPort + i, hostPort: hostPort + i, count: nil, bind: bind, proto: proto)
+                Forward(vm: vm, guestPort: guestPort + i, hostPort: hostPort + i, count: nil, bind: bind, proto: proto, note: nil)
             }
         }
     }

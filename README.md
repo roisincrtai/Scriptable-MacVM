@@ -96,7 +96,7 @@ $M network show                         # mode, subnet, DHCP, every VM's address
 $M network set --mode nat|bridged[:en0] # for all VMs
 $M network set --subnet 172.16.5.0/24 --range 172.16.5.10-172.16.5.99 --lease 3600
 $M network reserve aa:bb:cc:dd:ee:ff 172.16.0.50 --name printer
-$M network forward add dev 445 --host-port 1445   # host 127.0.0.1:1445 → dev:445
+$M network forward add dev 445 --host-port 1445 --note smb   # host 127.0.0.1:1445 → dev:445
 $M network forward add dev 5000-5010 --bind 0.0.0.0 --udp
 $M network forward list | remove 1445
 echo "$PASSWORD" | $M account dev set admin   # guest account macvm logs in with

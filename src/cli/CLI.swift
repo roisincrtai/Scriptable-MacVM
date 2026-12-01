@@ -64,7 +64,7 @@ enum CLI {
                                              the private network (default 172.16.0.0/24) or
                                              bridged; apply when no VM is running
       network reserve MAC IP [--name N] | unreserve MAC
-      network forward add TARGET PORT[-LAST] [--host-port N[-M]] [--bind ADDR] [--udp]
+      network forward add TARGET PORT[-LAST] [--host-port N[-M]] [--bind ADDR] [--udp] [--note TEXT]
                                          relay host ports to a VM's ports (NAT port forwarding).
                                          TARGET is a VM name or a host name, looked up at each
                                          connection (a changed address is followed); a range maps
@@ -397,9 +397,10 @@ enum CLI {
             }
             let bind = try p.value("--bind")
             let udp = p.flag("--udp")
+            let note = try p.value("--note")
             try p.finish()
             let f = PrivateNetworkConfig.Forward(vm: target, guestPort: guest, hostPort: host, count: count == 1 ? nil : count,
-                                                 bind: bind, proto: udp ? "udp" : nil)
+                                                 bind: bind, proto: udp ? "udp" : nil, note: note?.isEmpty == true ? nil : note)
             print(try PortForwarder.add(f) + (AppClient.isAppRunning ? "" : "; applies when the app or macvm run starts"))
         case "remove", "rm":
             guard let host = Int(try p.required("HOSTPORT")) else { throw MacVMError("HOSTPORT must be a number") }
@@ -410,12 +411,12 @@ enum CLI {
             try p.finish()
             let list = PrivateNetworkConfig.load().forwards ?? []
             if list.isEmpty { return print("no port forwards") }
-            print("PROTO\tHOST\tTARGET\tGUEST PORTS\tNOW AT")
+            print("PROTO\tHOST\tTARGET\tGUEST PORTS\tNOW AT\tNOTE")
             for f in list {
-                print("\(f.protocolName)\t\(f.bindAddress):\(f.hostText)\t\(f.vm)\t\(f.guestText)\t\(PortForwarder.resolve(f.vm))")
+                print("\(f.protocolName)\t\(f.bindAddress):\(f.hostText)\t\(f.vm)\t\(f.guestText)\t\(PortForwarder.resolve(f.vm))\t\(f.note ?? "")")
             }
         default:
-            throw MacVMError("network forward actions: add TARGET GUESTPORTS [--host-port N[-M]] [--bind ADDR] [--udp], remove HOSTPORT [--udp], list")
+            throw MacVMError("network forward actions: add TARGET GUESTPORTS [--host-port N[-M]] [--bind ADDR] [--udp] [--note TEXT], remove HOSTPORT [--udp], list")
         }
     }
 
