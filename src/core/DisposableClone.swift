@@ -3,6 +3,100 @@ import Foundation
 import MacVMBlockCache
 import MacVMYAML
 
+/// The disposable clones of the library.  They exist only in the app's
+/// memory: the app's registry is the real one; a CLI process gets a
+/// read-only copy from the app (AppRequest .disposables) the first time it
+/// needs one.  Each entry also counts as a reference on its snapshot and
+/// base: deleting, replacing or compacting them is refused while it exists.
+final class DisposableRegistry {
+    static let shared = DisposableRegistry()
+
+    struct Entry: Codable {
+        var name: String
+        var settings: VMSettings
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: VMSettings] = [:]
+    private var loaded = false
+    /// This process is the app: it owns the clones.
+    private(set) var isAuthoritative = false
+
+    func becomeAuthoritative() {
+        lock.lock(); defer { lock.unlock() }
+        isAuthoritative = true
+        loaded = true
+    }
+
+    /// CLI: the app's clones, fetched once.
+    private func loadIfNeeded() {
+        lock.lock()
+        let need = !loaded
+        loaded = true
+        lock.unlock()
+        guard need else { return }
+        var found: [String: VMSettings] = [:]
+        if AppClient.isAppRunning, let reply = try? AppClient.request(AppRequest(cmd: .disposables)), let list = reply.disposables {
+            for e in list { found[e.name] = e.settings }
+        }
+        // An app of an earlier version keeps its disposable clones as
+        // lazy_cache/clones/<name>.yaml: read those too (read-only).
+        let legacy = LazyCache.directory.appendingPathComponent("clones", isDirectory: true)
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: legacy.path)) ?? [] where f.hasSuffix(".yaml") {
+            let name = String(f.dropLast(5))
+            if found[name] == nil, let text = try? String(contentsOf: legacy.appendingPathComponent(f), encoding: .utf8),
+               let s = try? YAMLDecoder().decode(VMSettings.self, from: text) {
+                found[name] = s
+            }
+        }
+        lock.lock(); defer { lock.unlock() }
+        for (k, v) in found where entries[k] == nil { entries[k] = v }
+    }
+
+    /// The running app keeps disposable clones in memory (older apps did not).
+    static var appSupportsInMemoryClones: Bool {
+        (try? AppClient.request(AppRequest(cmd: .disposables)))?.disposables != nil
+    }
+
+    func settings(_ name: String) -> VMSettings? {
+        loadIfNeeded()
+        lock.lock(); defer { lock.unlock() }
+        return entries[name]
+    }
+
+    func names() -> [String] {
+        loadIfNeeded()
+        lock.lock(); defer { lock.unlock() }
+        return entries.keys.sorted()
+    }
+
+    var all: [Entry] {
+        lock.lock(); defer { lock.unlock() }
+        return entries.map { Entry(name: $0.key, settings: $0.value) }.sorted { $0.name < $1.name }
+    }
+
+    /// Adds or changes a clone (the app only).
+    func update(_ name: String, _ settings: VMSettings) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard isAuthoritative else {
+            throw MacVMError("disposable clones live in Scriptable MacVM: change \(name) through the app (it must be running)")
+        }
+        entries[name] = settings
+    }
+
+    func remove(_ name: String) {
+        lock.lock(); defer { lock.unlock() }
+        entries[name] = nil
+    }
+
+    func rename(_ old: String, to new: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard isAuthoritative else { throw MacVMError("disposable clones live in Scriptable MacVM: rename \(old) through the app") }
+        guard let s = entries.removeValue(forKey: old) else { throw MacVMError("no disposable clone named \(old)") }
+        entries[new] = s
+    }
+}
+
 /// A disposable clone runs on a snapshot of another VM without writing any
 /// disk file.  Reads come from the snapshot's clusters (immutable while the
 /// snapshot exists); the guest's writes go to a BlockCache (RAM share from
@@ -64,12 +158,19 @@ struct DisposableCacheConfig: Codable, Equatable {
 /// full.  Files there are unlinked as soon as they are created; anything
 /// left is from a process that no longer runs.
 ///
-///     clones/<name>.yaml   a disposable clone's definition (its vm.yaml)
-///     <name>/              its runtime folder while it runs: NVRAM copy,
-///                          sockets, lock, guest tools (removed at stop)
+///     <name>/              a running clone's runtime folder: NVRAM copy,
+///                          sockets, lock, guest tools, file disks (removed at stop)
 ///     cache-<pid>-XXXXXX   spill files (unlinked as soon as created)
-///     .ram-shares          the RAM pool's ledger (removed when empty)
+///     .ram-shares          the RAM pools' ledgers (removed when empty)
+///     .ramdisk-shares
+/// The app removes the whole folder when it quits and when it launches.
 enum LazyCache {
+    /// Removes lazy_cache entirely (app quit, and app launch: leftovers of
+    /// a crash).
+    static func removeAll() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
     static var directory: URL { Library.lazyCache(in: Library.root) }
     static var pool: RAMPool { RAMPool(ledger: directory.appendingPathComponent(".ram-shares")) }
 
@@ -78,7 +179,7 @@ enum LazyCache {
     static func removeStale(in dir: URL = directory) {
         BlockCache.removeStaleFiles(in: dir)
         let fm = FileManager.default
-        for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where name != "clones" && !name.hasPrefix(".") {
+        for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where !name.hasPrefix(".") {
             let sub = dir.appendingPathComponent(name, isDirectory: true)
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: sub.path, isDirectory: &isDir), isDir.boolValue else { continue }

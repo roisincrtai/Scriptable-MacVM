@@ -21,23 +21,21 @@ enum Library {
         return bundle(named: nameOrPath, in: root)
     }
 
-    /// <root>/lazy_cache: everything a disposable clone has on disk.
+    /// <root>/lazy_cache: what running disposable clones need on disk.
     static func lazyCache(in root: URL) -> URL { root.appendingPathComponent("lazy_cache", isDirectory: true) }
-    /// Definitions of disposable clones: <root>/lazy_cache/clones/<name>.yaml.
-    static func definitions(in root: URL) -> URL { lazyCache(in: root).appendingPathComponent("clones", isDirectory: true) }
 
     /// The VM folder <root>/<name>/, or else the disposable clone <name>.
     static func bundle(named name: String, in root: URL) -> VMBundle {
         let folder = VMBundle(url: root.appendingPathComponent(name, isDirectory: true))
-        if !folder.exists, FileManager.default.fileExists(atPath: definitions(in: root).appendingPathComponent(name + ".yaml").path) {
+        if !folder.exists, root.standardizedFileURL == Library.root.standardizedFileURL,
+           DisposableRegistry.shared.settings(name) != nil {
             return disposableBundle(named: name, in: root)
         }
         return folder
     }
 
     static func disposableBundle(named name: String, in root: URL) -> VMBundle {
-        VMBundle(url: lazyCache(in: root).appendingPathComponent(name, isDirectory: true),
-                 definitionURL: definitions(in: root).appendingPathComponent(name + ".yaml"))
+        VMBundle(url: lazyCache(in: root).appendingPathComponent(name, isDirectory: true), isDisposableClone: true)
     }
 
     /// Names that would clash with lazy_cache's own entries.
@@ -48,16 +46,10 @@ enum Library {
         }
     }
 
-    /// Removes lazy_cache/clones (and lazy_cache) once nothing is left in them.
-    static func removeEmptyDefinitions(in root: URL) {
-        rmdir(definitions(in: root).path)
-        rmdir(lazyCache(in: root).path)
-    }
-
     /// A VM folder (or anything else) or a disposable clone has this name.
     static func nameTaken(_ name: String, in root: URL) -> Bool {
         FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path)
-            || FileManager.default.fileExists(atPath: definitions(in: root).appendingPathComponent(name + ".yaml").path)
+            || (root.standardizedFileURL == Library.root.standardizedFileURL && DisposableRegistry.shared.settings(name) != nil)
     }
 
     static func validate(name: String) throws {
@@ -76,9 +68,7 @@ enum Library {
             .map { VMBundle(url: $0) }
             .filter { $0.exists }
         let names = Set(folders.map(\.name))
-        let defs = ((try? FileManager.default.contentsOfDirectory(atPath: definitions(in: root).path)) ?? [])
-            .filter { $0.hasSuffix(".yaml") && !$0.hasPrefix(".") }
-            .map { String($0.dropLast(5)) }
+        let defs = root.standardizedFileURL != Library.root.standardizedFileURL ? [] : DisposableRegistry.shared.names()
             .filter { !names.contains($0) }
             .map { disposableBundle(named: $0, in: root) }
         return (folders + defs).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }

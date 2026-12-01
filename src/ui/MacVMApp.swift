@@ -52,7 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let busy = LibraryModel.shared.runningCount
+        // Running disposable clones are powered off without asking: they
+        // are gone at quit by design.
+        let busy = LibraryModel.shared.runningKeptCount
         guard busy > 0 else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = busy == 1 ? "A virtual machine is running." : "\(busy) virtual machines are running."

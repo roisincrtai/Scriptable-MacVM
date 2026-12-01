@@ -17,8 +17,11 @@ final class LibraryModel: ObservableObject {
     private var appServer: AppServer?
 
     private init() {
+        // This process owns the disposable clones (in memory only); what an
+        // earlier app left in lazy_cache (a crash) goes now.
+        DisposableRegistry.shared.becomeAuthoritative()
+        LazyCache.removeAll()
         PrivateNetwork.ensureAllAddresses()
-        LazyCache.removeStale()
         refresh()
         selection = controllers.first?.id
         let server = AppServer(library: self)
@@ -30,6 +33,8 @@ final class LibraryModel: ObservableObject {
     }
 
     var runningCount: Int { controllers.filter { $0.isRunningHere || $0.isInstalling }.count }
+    /// Running VMs worth asking about at quit (disposable clones are not).
+    var runningKeptCount: Int { controllers.filter { ($0.isRunningHere && !$0.bundle.isDisposableClone) || $0.isInstalling }.count }
 
     func controller(named name: String) -> VMController? {
         let bundle = Library.bundle(name)
@@ -42,6 +47,10 @@ final class LibraryModel: ObservableObject {
 
     func shutdown() {
         appServer?.stop()
+        // Disposable clones go with the app: power them off, then remove
+        // everything they had on disk.
+        for c in controllers where c.bundle.isDisposableClone && c.isRunningHere { _ = c.stop(force: true) }
+        LazyCache.removeAll()
     }
 
     func controller(_ id: String?) -> VMController? {

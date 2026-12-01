@@ -37,11 +37,11 @@ enum CLI {
                                              NAME's.  NEW gets its own machine identifier and MAC
                                              address and uses NAT; its guest is renamed H (default
                                              NEW) at first boot.  It boots afresh.
-                                             --disposable: a disposable clone instead: it writes no
-                                             disk file and nothing outside lazy_cache/ (its
-                                             definition is lazy_cache/clones/NEW.yaml); its changes
-                                             live in a RAM/temp-file cache and are dropped when it
-                                             stops, so each run starts from SNAP again (see `cache`)
+                                             --disposable: a disposable clone instead, made in the
+                                             running app (open it first): it exists only in the app's
+                                             memory and writes no disk file; its changes live in a
+                                             RAM/temp-file cache.  When it stops, or the app quits,
+                                             it is gone.  (A VM to keep is a linked clone.)
       rename NAME NEW                        rename a stopped VM (its linked clones follow)
       delete NAME                            delete a stopped VM: a linked clone's data goes back to
                                              its base for good; a standalone VM goes to the Trash.
@@ -403,11 +403,17 @@ enum CLI {
         let disposable = p.flag("--disposable")
         try p.finish()
         if disposable {
-            // Writes no disk file, so it needs no image owner: done here even with the app running.
-            let s = try VMOps.cloneDisposable(Library.bundle(name), snapshot: snap, name: newName, hostname: hostname)
-            print("disposable clone \(newName) of \(name) at \"\(snap)\": MAC \(s.macAddress), new machine identifier; "
-                  + "its changes are dropped whenever it stops")
-            return print("start it with: macvm start \(newName)   (or macvm run \(newName))")
+            // It lives in the app's memory: only the app can make one.
+            guard AppClient.isAppRunning else {
+                throw MacVMError("disposable clones exist only in Scriptable MacVM: open Scriptable MacVM first")
+            }
+            // An older app would quietly make a linked clone instead.
+            guard DisposableRegistry.appSupportsInMemoryClones else {
+                throw MacVMError("the running Scriptable MacVM is an older version: quit and reopen it to make disposable clones")
+            }
+            print(try app(AppRequest(cmd: .clone, name: name, snapshot: snap, newName: newName, hostname: hostname,
+                                     disposable: true)).message ?? "cloned")
+            return print("start it with: macvm start \(newName)   (it is gone when it stops or the app quits)")
         }
         // The app may be running the base VM: it owns the shared image files then.
         if AppClient.isAppRunning {
@@ -527,9 +533,7 @@ enum CLI {
     private static func deleteVM(_ p: inout ArgParser) throws {
         let name = try p.required("NAME")
         try p.finish()
-        // A disposable clone touches no disk file: its definition is all there is.
-        let isDisposable = (try? Library.bundle(name).loadSettings())?.disposable != nil
-        if AppClient.isAppRunning && !isDisposable {
+        if AppClient.isAppRunning {
             print(try app(AppRequest(cmd: .delete, name: name)).message ?? "deleted")
         } else {
             try VMOps.deleteVM(Library.bundle(name))
@@ -718,7 +722,7 @@ enum CLI {
             return printJSON(Out(name: bundle.name, installed: bundle.isInstalled, owner: owner,
                                  running: running, settings: settings, snapshots: snapshots))
         }
-        print("name:      \(bundle.name)  (\((bundle.definitionURL ?? bundle.url).path))")
+        print("name:      \(bundle.name)  (\(bundle.isDisposableClone ? "disposable clone, in Scriptable MacVM's memory" : bundle.url.path))")
         print("hardware:  \(settings.cpuCount) CPUs, \(formatBytes(settings.memoryBytes)) RAM, display "
               + "\(settings.displayWidth)x\(settings.displayHeight)")
         if let d = settings.disposable {
@@ -835,15 +839,24 @@ enum CLI {
             let size = try parseSize(try p.required("SIZE"))
             let label = try p.value("--name")
             try p.finish()
-            let (disk, note) = try ExtraDisks.add(Library.bundle(name), kind: action == "add-ram" ? .ram : .file, bytes: size, label: label)
-            if let note { log(note) }
-            print("added \(disk.kind.rawValue) disk \(disk.label) (\(formatBytes(disk.bytes))); in the guest from the next start"
-                  + " (Linux: /dev/disk/by-id/virtio-\(disk.label))")
+            let kind: ExtraDisk.Kind = action == "add-ram" ? .ram : .file
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .diskAddExtra, name: name, extraDisk: ExtraDisk(kind: kind, label: label ?? "", bytes: size))).message ?? "ok")
+            } else {
+                let (disk, note) = try ExtraDisks.add(Library.bundle(name), kind: kind, bytes: size, label: label)
+                if let note { log(note) }
+                print("added \(disk.kind.rawValue) disk \(disk.label) (\(formatBytes(disk.bytes))); in the guest from the next start"
+                      + " (Linux: /dev/disk/by-id/virtio-\(disk.label))")
+            }
         case "remove", "rm":
             let label = try p.required("LABEL")
             try p.finish()
-            try ExtraDisks.remove(Library.bundle(name), label: label)
-            print("removed disk \(label)")
+            if AppClient.isAppRunning {
+                print(try app(AppRequest(cmd: .diskRemoveExtra, name: name, extraDisk: ExtraDisk(kind: .file, label: label, bytes: 0))).message ?? "ok")
+            } else {
+                try ExtraDisks.remove(Library.bundle(name), label: label)
+                print("removed disk \(label)")
+            }
         case "attach":
             let readOnly = p.flag("--ro")
             let url = try p.required("URL")

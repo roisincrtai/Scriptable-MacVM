@@ -59,17 +59,17 @@ another).
 A linked clone's folder holds only `vm.yaml` (with a `linked:` entry naming
 its parent VM, the snapshot it runs on, and the VM whose disk files hold its
 data) and `nvram.bin`: its disks are heads inside the base VM's qcow2 files.
-A disposable clone has no folder: everything of it is in `lazy_cache/`, see
-below.
+A disposable clone has no folder and no file: it exists only in the app's
+memory (see below).
 
 `network.yaml` in the library root holds the network settings shared by all
 VMs; `cache.yaml` the RAM limits of disposable clones.
 
-`lazy_cache/` holds what disposable clones have on disk, and nothing else
-does: `clones/<name>.yaml` (a clone's definition, its `vm.yaml`), `<name>/`
-while it runs (NVRAM copied from its snapshot, sockets, lock; removed when it
-stops) and spill files (deleted as soon as they are created). It is removed
-when the last disposable clone is deleted.
+`lazy_cache/` holds only what running disposable clones need on disk:
+`<name>/` while one runs (NVRAM copied from its snapshot, sockets, lock,
+file disks; removed when it stops), spill files (deleted as soon as they
+are created) and the RAM pools' ledgers. The app deletes the whole folder
+when it quits and, in case it crashed, when it launches.
 
 macOS restore images download to `~/Downloads`, resumably, and are reused.
 
@@ -98,7 +98,7 @@ $M snapshot dev save before --live      # VM running: memory included
 $M snapshot dev restore clean
 $M start dev --resume before            # continue from a live snapshot
 $M clone dev dev2 --snapshot clean      # linked VM on a snapshot (dev may run)
-$M clone dev tmp --snapshot clean --disposable   # disposable clone: changes dropped at every stop
+$M clone dev tmp --snapshot clean --disposable   # disposable clone (in the app's memory; gone when it stops)
 $M cache set --total 4G --per-vm 1G     # RAM for disposable clones' write caches
 $M machines [--json]                    # every VM and snapshot: type, CPUs, disks, host space, state
 $M rename dev2 dev-b; $M delete dev-b
@@ -142,20 +142,23 @@ deleting a linked VM gives its data back. A live snapshot's memory state
 belongs to the source's hardware identity, so a linked VM boots afresh.
 
 A disposable clone is made the same way (Create VM › Disposable clone, or
-`clone --disposable`) and is a machine of its own in the same sense, but
-writes no disk file at all, and nothing outside `lazy_cache/`. It reads its snapshot's clusters (read-only, no
+`clone --disposable`, which needs the app running) and is a machine of its
+own in the same sense, but it exists only in the app's memory and writes no
+disk file. It is shown like any VM (flame icon) until it stops — by a guest
+shutdown, `macvm stop`, a power-off or the app quitting — and then it is
+gone; a VM to keep is a linked clone. It reads its snapshot's clusters (read-only, no
 lock: they never change while the snapshot exists) and keeps the guest's
 writes in a block cache: in RAM up to its share (most recently and often
 used blocks first), the rest in a temporary file in `lazy_cache/`, created
 only when needed and unlinked at once, so it disappears even if macvm
-crashes. When the VM stops, everything it wrote is dropped and its RAM
-share goes back to the pool; the next start begins at the snapshot again
-(the computer name is set at every boot). A reboot inside the guest keeps
-the data. The RAM pool (default 4 GB for all disposable clones together,
+crashes. When it stops, everything it wrote is dropped and its RAM share
+goes back to the pool. A reboot inside the guest keeps the data. The RAM pool (default 4 GB for all disposable clones together,
 at most 1 GB each; Hardware page or `cache set`) is shared by every macvm
 process; a clone started when it is used up runs on the file alone.
-While a disposable clone exists, its snapshot cannot be deleted or
-replaced; it cannot itself be snapshotted, suspended or given disks.
+While a disposable clone exists it counts as a reference on its snapshot
+and base (held in the app's memory): they cannot be deleted, replaced,
+renamed or compacted. It cannot itself be snapshotted, suspended or given
+qcow2 disks.
 
 ### Extra disks
 
@@ -165,9 +168,9 @@ disks and attached image files / NBD disks:
 
 * **file** (`disk add-file SIZE`): a sparse raw image in the VM folder
   (`extra-disks/LABEL.img`), attached directly. `disk remove` or deleting the
-  VM deletes it. A disposable clone records only the size and label: its file
-  is created empty in `lazy_cache/<name>/` at every start and deleted when it
-  stops (or, after a crash, at the next start of a disposable clone).
+  VM deletes it. A disposable clone's file is created empty in
+  `lazy_cache/<name>/` when it starts and deleted when it stops (or, after a
+  crash, when the app launches).
   A file disk is refused if, once full, it could leave less than 20 GB free
   on the host volume (counting the VM's other file disks; `cache set
   --min-free`).
@@ -337,8 +340,8 @@ swift test --scratch-path build/swiftpm          # YAML library, disposable clon
 $M debug qcow2 selftest /tmp/q --rounds 600      # random I/O and snapshots against a shadow copy
 $M debug qcow2 check FILE
 MACVM=$M BASE=dev SNAP=clean tests/product/macvm-tests.sh [--offline]
-MACVM=$M MACVM_HOME=/tmp/lib BASE=lin SNAP=clean tests/product/disposable-tests.sh
-MACVM=$M MACVM_HOME=/tmp/lib DBASE=lin LBASE=lin-copy SNAP=clean tests/product/extra-disks.sh
+MACVM=$M BASE=lin-copy SNAP=clean [RO_BASE=lin] tests/product/disposable-tests.sh   # app running
+MACVM=$M DBASE=lin LBASE=lin-copy SNAP=clean tests/product/extra-disks.sh            # app running
 ```
 
 `tests/product/macvm-tests.sh` tests the product through the CLI: linked
@@ -347,14 +350,14 @@ delete, network settings, reservations and the global mode, guest accounts;
 and, booting linked clones of `BASE`: DHCP, NAT and computer name, two VMs on
 the private network, pause/resume and suspend/resume timing, live snapshots,
 concurrent writes into the shared image, and the image check afterwards.
-`tests/product/extra-disks.sh` runs a disposable and a linked clone with
-file and RAM disks: guest order and serials, data patterns, a guest reboot,
-what is kept or emptied at stop, deletion of image files (stop, kill -9 and
-stale cleanup, `disk remove`, VM delete), the RAM-disk limit and refusals.
-`tests/product/disposable-tests.sh` boots disposable clones of a Linux VM
-with `macvm run` in a test library and checks that the base's files stay
-byte-identical (heavy writes, kill -9 mid-write, a full `lazy_cache`
-volume), that a disposable clone changes nothing in the library outside
-`lazy_cache` and leaves only its definition there when stopped (nothing once
-deleted), the RAM accounting with several clones, refusals, the machines
-table, and that each run starts clean.
+Both product scripts below drive the running app (`macvm start/stop`).
+`tests/product/extra-disks.sh` runs disposable and linked clones with file
+and RAM disks: guest order and serials, data patterns, a guest reboot, what
+is kept or emptied at stop, deletion of image files (stop, power-off,
+`disk remove`, VM delete), the RAM-disk limit, refusals and share parsing.
+`tests/product/disposable-tests.sh` checks that disposable clones exist only
+in memory (no file at creation; gone, with nothing left, after a stop or a
+power-off; gone and `lazy_cache` deleted when the app quits; crash leftovers
+removed at launch; the CLI refuses to make one without the app), that the
+base stays byte-identical, the snapshot/base protections, spill and RAM
+accounting with several clones, and a guest reboot.

@@ -58,6 +58,7 @@ final class AppServer {
         library.refresh()
         if r.cmd == .ping { return reply(AppReply(ok: true, message: "MacVM app pid \(getpid())")) }
         if r.cmd == .list { return reply(AppReply(ok: true, vms: library.summaries())) }
+        if r.cmd == .disposables { return reply(AppReply(ok: true, disposables: DisposableRegistry.shared.all)) }
 
         if r.cmd == .networkShow { return reply(AppReply(ok: true, message: NetworkReport.text())) }
         if r.cmd == .networkSet {
@@ -91,9 +92,22 @@ final class AppServer {
         case .clone:
             guard let snap = r.snapshot, let newName = r.newName else { return fail(MacVMError("clone needs a snapshot and a new name")) }
             do {
-                try library.clone(c, snapshot: snap, name: newName, hostname: r.hostname)
-                ok("linked clone \(newName) of \(name) at \"\(snap)\"")
+                let disposable = r.disposable ?? false
+                try library.clone(c, snapshot: snap, name: newName, hostname: r.hostname, disposable: disposable)
+                ok(disposable ? "disposable clone \(newName) of \(name) at \"\(snap)\" (in memory only)"
+                              : "linked clone \(newName) of \(name) at \"\(snap)\"")
             } catch { fail(error) }
+        case .diskAddExtra:
+            guard let d = r.extraDisk else { return fail(MacVMError("missing disk")) }
+            do {
+                try c.addExtraDisk(kind: d.kind, bytes: d.bytes, label: d.label.isEmpty ? nil : d.label)
+                let added = c.settings?.extraDiskList.last
+                ok("added \(d.kind.rawValue) disk \(added?.label ?? d.label) (\(formatBytes(d.bytes))); in the guest from the next start"
+                   + " (Linux: /dev/disk/by-id/virtio-\(added?.label ?? d.label))")
+            } catch { fail(error) }
+        case .diskRemoveExtra:
+            guard let d = r.extraDisk else { return fail(MacVMError("missing disk")) }
+            do { try c.removeExtraDisk(d.label); ok("removed disk \(d.label)") } catch { fail(error) }
         case .delete:
             do { try library.delete(c); ok("deleted \(name)") } catch { fail(error) }
         case .rename:
@@ -153,7 +167,7 @@ final class AppServer {
             do { ok(try c.addShare(spec: r.share ?? "")) } catch { fail(error) }
         case .shareRemove:
             do { try c.removeShare(r.share ?? ""); ok("removed share \(r.share ?? "")") } catch { fail(error) }
-        case .ping, .list, .create, .networkShow, .networkSet:
+        case .ping, .list, .create, .networkShow, .networkSet, .disposables:
             break
         }
     }

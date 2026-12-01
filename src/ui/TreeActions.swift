@@ -117,7 +117,7 @@ private struct TreeActionsModifier: ViewModifier {
                 switch action {
                 case .deleteVM(let c):
                     Text(c.settings?.disposable != nil
-                         ? "It is removed from the library. It keeps no data; the snapshot it ran on is unchanged."
+                         ? "It exists only in memory and keeps no data; the snapshot it was made from is unchanged."
                          : c.settings?.linked == nil
                          ? "Its folder, with its disks and snapshots, goes to the Trash."
                          : "Its changes and snapshots are deleted for good; the VM it was made from is unchanged. This cannot be undone.")
@@ -192,8 +192,8 @@ struct NameSheet: View {
 
 /// Makes a VM that runs on a snapshot, with no disk copy.  A linked clone
 /// is a folder with vm.yaml and NVRAM and keeps its changes in the base's
-/// disk files; a disposable clone is only a definition in lazy_cache/,
-/// writes no disk file and drops its changes when it stops.
+/// disk files; a disposable clone exists only in the app's memory, writes
+/// no disk file and is gone when it stops.
 struct CreateLinkedVMSheet: View {
     enum Kind: Hashable { case linked, disposable }
 
@@ -217,7 +217,7 @@ struct CreateLinkedVMSheet: View {
             .labelsHidden()
             Text(kind == .linked
                  ? "Keeps its changes, stored in \(controller.name)'s disk files."
-                 : "Starts from this snapshot at every run; its changes stay in RAM and a temporary file and are dropped when it stops.")
+                 : "Exists only while it runs in this app: its changes stay in RAM and a temporary file, and when it stops (or the app quits) it is gone. Writes no disk file.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

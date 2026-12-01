@@ -149,17 +149,16 @@ struct SnapshotMeta: Codable {
 ///     guest-tools/        regenerated each boot; shared read-only as "macvm-tools"
 ///     .lock, control.sock, nbd.sock   runtime only
 ///
-/// A disposable clone has no folder in the library: its definition is
-/// <library>/lazy_cache/clones/<name>.yaml, and `url` is its runtime folder
+/// A disposable clone exists only in the app's memory (DisposableRegistry):
+/// its settings are there, and `url` is its runtime folder
 /// <library>/lazy_cache/<name>/ (NVRAM copy, sockets, lock, guest tools),
-/// which exists only while it runs or is locked.
+/// which exists only while it runs.
 struct VMBundle {
     let url: URL
-    /// A disposable clone's definition file (its vm.yaml).
-    var definitionURL: URL? = nil
+    /// An in-memory disposable clone.
+    var isDisposableClone = false
 
-    var isDisposableClone: Bool { definitionURL != nil }
-    var settingsURL: URL      { definitionURL ?? url.appendingPathComponent("vm.yaml") }
+    var settingsURL: URL      { url.appendingPathComponent("vm.yaml") }
     var auxStorageURL: URL    { url.appendingPathComponent("nvram.bin") }
     func diskURL(_ index: Int) -> URL { url.appendingPathComponent("disk\(index).qcow2") }
     var guestToolsURL: URL    { url.appendingPathComponent("guest-tools") }
@@ -176,7 +175,7 @@ struct VMBundle {
     var name: String          { url.lastPathComponent }
 
     var exists: Bool {
-        if let d = definitionURL { return FileManager.default.fileExists(atPath: d.path) }
+        if isDisposableClone { return DisposableRegistry.shared.settings(name) != nil }
         return FileManager.default.fileExists(atPath: settingsURL.path)
             || FileManager.default.fileExists(atPath: url.appendingPathComponent(Legacy.settings).path)
     }
@@ -185,7 +184,7 @@ struct VMBundle {
 
     /// The library this VM is in.
     var libraryRoot: URL {
-        if let d = definitionURL { return d.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent() }
+        if isDisposableClone { return url.deletingLastPathComponent().deletingLastPathComponent() }
         return url.deletingLastPathComponent()
     }
 
@@ -195,7 +194,7 @@ struct VMBundle {
     }
 
     /// Everything this VM has on disk (for host space shown in tables).
-    var footprintURLs: [URL] { [definitionURL, url].compactMap { $0 } }
+    var footprintURLs: [URL] { [url] }
 
     /// The folder whose disk<N>.qcow2 hold this VM's disks.
     func storage(_ settings: VMSettings) -> VMBundle {
@@ -223,6 +222,12 @@ struct VMBundle {
     }
 
     func loadSettings() throws -> VMSettings {
+        if isDisposableClone {
+            guard let s = DisposableRegistry.shared.settings(name) else {
+                throw MacVMError("no disposable clone named \(name) (they live only while Scriptable MacVM runs)")
+            }
+            return s
+        }
         try migrateIfNeeded()
         guard FileManager.default.fileExists(atPath: settingsURL.path) else {
             throw MacVMError("no VM at \(url.path) — run `macvm install` first")
@@ -236,9 +241,7 @@ struct VMBundle {
     }
 
     func save(_ settings: VMSettings) throws {
-        if let d = definitionURL {
-            try FileManager.default.createDirectory(at: d.deletingLastPathComponent(), withIntermediateDirectories: true)
-        }
+        if isDisposableClone { return try DisposableRegistry.shared.update(name, settings) }
         let enc = YAMLEncoder()
         enc.headerComment = "MacVM virtual machine \"\(name)\". Edit only while the VM is stopped."
         try enc.encode(settings).write(to: settingsURL, atomically: true, encoding: .utf8)
@@ -326,7 +329,7 @@ struct VMBundle {
     /// per-snapshot meta.json/settings.json into vm.yaml, and renames
     /// AuxiliaryStorage to nvram.bin.  No-op once vm.yaml exists.
     func migrateIfNeeded() throws {
-        guard definitionURL == nil else { return }
+        guard !isDisposableClone else { return }
         let fm = FileManager.default
         let legacySettings = url.appendingPathComponent(Legacy.settings)
         guard !fm.fileExists(atPath: settingsURL.path), fm.fileExists(atPath: legacySettings.path) else { return }

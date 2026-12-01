@@ -613,7 +613,7 @@ final class VMController: NSObject, ObservableObject, Identifiable {
     }
 
     func revealInFinder() {
-        NSWorkspace.shared.activateFileViewerSelecting([bundle.definitionURL ?? bundle.url])
+        NSWorkspace.shared.activateFileViewerSelecting([bundle.url])
     }
 
     func moveToTrash() -> Bool {

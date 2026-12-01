@@ -171,7 +171,7 @@ struct VMDetailView: View {
                         .font(.caption)
                     }
                     if let d = controller.settings?.disposable {
-                        Button("Disposable clone of \(d.parent) › \(d.snapshot): changes are dropped when it stops") {
+                        Button("Disposable clone of \(d.parent) › \(d.snapshot): in memory only, gone when it stops") {
                             if let parent = library.controller(named: d.parent) {
                                 library.selection = LibraryModel.snapshotTag(parent, d.snapshot)
                             }
@@ -317,7 +317,7 @@ struct VMDetailView: View {
             ForEach(controller.settings?.extraDiskList ?? [], id: \.label) { d in
                 HStack {
                     LabeledContent(d.label, value: formatBytes(d.bytes) + (d.kind == .ram ? " RAM disk, emptied at every stop"
-                        : controller.bundle.isDisposableClone ? " file disk, new and empty at every start" : " file disk"))
+                        : controller.bundle.isDisposableClone ? " file disk, exists only while it runs" : " file disk"))
                     Button { confirmRemoveExtra = d.label } label: { Image(systemName: "minus.circle") }
                         .buttonStyle(.borderless)
                         .disabled(!controller.canEditHardware)

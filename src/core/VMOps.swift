@@ -74,15 +74,16 @@ enum VMOps {
         try refuseIfRunningLinked(bundle)
         let children = linkedChildren(of: bundle), dependents = linkedDependents(of: bundle)
         try withLock(bundle, "rename") {
-            if let def = bundle.definitionURL {
-                // A disposable clone is its definition file.
+            if bundle.isDisposableClone {
+                // A disposable clone is an entry in the app's memory.
                 try Library.validateDisposable(name: newName)
-                try FileManager.default.moveItem(at: def, to: Library.disposableBundle(named: newName, in: bundle.libraryRoot).definitionURL!)
+                try DisposableRegistry.shared.rename(bundle.name, to: newName)
             } else {
                 try FileManager.default.moveItem(at: bundle.url, to: bundle.libraryRoot.appendingPathComponent(newName, isDirectory: true))
             }
         }
-        for c in Set((children + dependents).map(\.url)).map({ VMBundle(url: $0) }) {
+        var seen = Set<String>()
+        for c in children + dependents where seen.insert(c.name).inserted {
             try c.update { s in
                 if s.linked?.parent == bundle.name { s.linked?.parent = newName }
                 if s.linked?.storage == bundle.name { s.linked?.storage = newName }
@@ -207,11 +208,9 @@ enum VMOps {
     }
 
     /// Creates disposable clone `name` of `source` at its snapshot
-    /// `snapshot`.  Nothing is written to any disk file, now or when it
-    /// runs, and nothing outside lazy_cache/: it is just its definition,
-    /// lazy_cache/clones/<name>.yaml, and each run reads the
-    /// snapshot and keeps its writes in a block cache that is dropped when
-    /// it stops.  Otherwise it is a machine of its own like a linked clone
+    /// `snapshot`.  It exists only in the app's memory (DisposableRegistry;
+    /// call this in the app) and writes no file: its run reads the snapshot
+    /// and keeps its writes in a block cache, and when it stops it is gone.  Otherwise it is a machine of its own like a linked clone
     /// (machine identifier, MAC address, NAT address, computer name — set
     /// at every boot, since nothing persists).  `source` may be running.
     @discardableResult
@@ -235,9 +234,11 @@ enum VMOps {
         let sizes = try (0..<count).map { i in try QCOW2SnapshotReader(url: store.diskURL(i), entry: entry).size }
         guard !sizes.isEmpty else { throw MacVMError("snapshot \"\(snapshot)\" has no disks") }
 
-        // Only its definition is written (lazy_cache/clones/<name>.yaml): the
-        // NVRAM is copied from the snapshot at each start, into its runtime
-        // folder, and the Linux seed is the parent's (read-only).
+        // Nothing is written: the NVRAM is copied from the snapshot into its
+        // runtime folder when it starts, and the Linux seed is the parent's.
+        guard DisposableRegistry.shared.isAuthoritative else {
+            throw MacVMError("disposable clones live in Scriptable MacVM: open it first (they exist only while it runs)")
+        }
         do {
             var s = src
             s.macAddress = VZMACAddress.randomLocallyAdministered().string
@@ -260,8 +261,7 @@ enum VMOps {
             try PrivateNetwork.ensureAddress(dest)
             return try dest.loadSettings()
         } catch {
-            if let def = dest.definitionURL { try? FileManager.default.removeItem(at: def) }
-            Library.removeEmptyDefinitions(in: source.libraryRoot)
+            DisposableRegistry.shared.remove(name)
             throw error
         }
     }
@@ -312,10 +312,9 @@ enum VMOps {
             let kind = (try? child.loadSettings())?.kindName ?? "linked clone"
             throw MacVMError("\(child.name) is a \(kind) of \(bundle.name): delete it first")
         }
-        if let def = bundle.definitionURL {
-            // Its definition is all it has (the lock's release removes its runtime folder).
-            try withLock(bundle, "delete") { try FileManager.default.removeItem(at: def) }
-            Library.removeEmptyDefinitions(in: bundle.libraryRoot)
+        if bundle.isDisposableClone {
+            // Only an entry in memory (the lock's release removes any runtime folder).
+            try withLock(bundle, "delete") { DisposableRegistry.shared.remove(bundle.name) }
             return
         }
         let linked = try withLock(bundle, "delete") { () -> Bool in

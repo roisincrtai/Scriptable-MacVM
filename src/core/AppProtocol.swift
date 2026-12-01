@@ -32,6 +32,7 @@ struct AppRequest: Codable {
         case compact, setNetwork, discardState
         case clone, delete, rename, snapshotRename
         case networkShow, networkSet
+        case disposables, diskAddExtra, diskRemoveExtra
     }
     var cmd: Command
     var name: String?
@@ -51,6 +52,10 @@ struct AppRequest: Codable {
     var hostname: String?
     /// networkSet: the private network's new settings.
     var networkConfig: PrivateNetworkConfig?
+    /// clone: make a disposable clone (it lives in the app's memory).
+    var disposable: Bool?
+    /// diskAddExtra / diskRemoveExtra: the disk (an empty label: automatic).
+    var extraDisk: ExtraDisk?
 }
 
 struct InstallProgress: Codable {
@@ -81,6 +86,8 @@ struct AppReply: Codable {
     var ok: Bool
     var message: String?
     var vms: [VMSummary]?
+    /// disposables: the app's in-memory disposable clones.
+    var disposables: [DisposableRegistry.Entry]?
 }
 
 extension Library {

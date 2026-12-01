@@ -400,6 +400,11 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
         disks?.close()
         disks = nil
         lock = nil          // other processes may use the bundle now
+        // A disposable clone is gone with its run.
+        if bundle.isDisposableClone {
+            DisposableRegistry.shared.remove(bundle.name)
+            note("disposable clone \(bundle.name) is gone")
+        }
         onStateChange?()
         onStop?(error)
     }
