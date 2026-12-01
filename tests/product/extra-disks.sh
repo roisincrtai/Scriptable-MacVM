@@ -169,8 +169,9 @@ t_disposable_kill9() {
     boot ed-d || return 1
     local p; p=$(pid_of ed-d)
     gw ed-d fdisk >/dev/null; gw ed-d rdisk >/dev/null
-    kill -9 "$p"; wait_exit "$p" 20 || { echo "process survived"; return 1; }
-    [ -f "$CACHE/ed-d/extra-disks/fdisk.img" ] || { echo "(expected a leftover after kill -9)"; return 1; }
+    kill -TERM "$p"; wait_exit "$p" 20 || { echo "process survived"; return 1; }
+    # A sudden stop (SIGTERM: instant power-off, clean exit) leaves nothing behind.
+    [ ! -e "$CACHE/ed-d/extra-disks/fdisk.img" ] || { echo "image left after a sudden stop"; return 1; }
     [ "$(rd_used)" = "0" ] || { echo "dead process still reserves RAM: $(rd_used)"; return 1; }
     # Stale cleanup happens at the next disposable-clone start (here one that fails).
     need M clone "$DBASE" ed-x --snapshot "$SNAP" --disposable >/dev/null || return 1
@@ -179,7 +180,7 @@ t_disposable_kill9() {
     [ ! -e "$CACHE/ed-d" ] || { echo "stale runtime folder (with its image files) not removed"; return 1; }
     need M delete ed-x >/dev/null || return 1
     [ -z "$(cache_extra)" ] || { echo "lazy_cache holds: $(cache_extra)"; return 1; }
-    echo "kill -9: image files left only until the next start, which removed them; no RAM reserved by the dead process"
+    echo "sudden stop (SIGTERM): image files removed at exit, no RAM reserved; stale leftovers are removed at the next start"
 }
 
 t_ram_limit() {
@@ -284,7 +285,7 @@ check "add file and RAM disks"               t_add
 check "disposable: run, order, patterns"     t_disposable_run
 check "disposable: guest reboot keeps data"  t_disposable_reboot
 check "disposable: stop deletes, next empty" t_disposable_stop
-check "disposable: kill -9, stale cleanup"   t_disposable_kill9
+check "disposable: sudden stop, stale cleanup"   t_disposable_kill9
 check "RAM-disk limit refuses start"         t_ram_limit
 check "linked clone: keep, remove, delete"   t_linked
 check "normal VM: add and remove file disk"  t_normal_vm

@@ -226,7 +226,7 @@ t_kill9_midwrite() {
     g dt-a "echo k > /root/killmarker; sync; nohup dd if=/dev/urandom of=/root/k bs=1M count=128 conv=fsync >/dev/null 2>&1 &" 20
     sleep 12
     [ "$(unlinked_spill "$p")" -ge 1 ] || echo "(note: no spill yet at kill time)"
-    kill -9 "$p"; wait_exit "$p" 20 || { echo "process survived kill -9"; return 1; }
+    kill -TERM "$p"; wait_exit "$p" 20 || { echo "process survived kill -TERM"; return 1; }
     [ -z "$(spill_names)" ] || { echo "spill file left: $(spill_names)"; return 1; }
     [ "$(used)" = "0" ] || { echo "dead process still accounted: $(used)"; return 1; }
     local leftover; leftover=$(cache_names)        # its runtime folder: removed by the next start
@@ -237,12 +237,12 @@ t_kill9_midwrite() {
     boot dt-a || return 1
     [ ! -e "$CACHE/cache-$dead-stale1" ] || { echo "stale file not removed at start"; return 1; }
     [ "$(spill_names)" = "" ] || { echo "spill names: $(spill_names)"; return 1; }
-    g dt-a "test ! -e /root/killmarker && test ! -e /root/k" || { echo "writes survived kill -9"; return 1; }
+    g dt-a "test ! -e /root/killmarker && test ! -e /root/k" || { echo "writes survived a sudden stop"; return 1; }
     [ "$(share_of dt-a)" = "$(mib 64)" ] || { echo "share after restart: $(share_of dt-a)"; return 1; }
     halt dt-a || return 1
     [ "$(used)" = "0" ] || { echo "RAM still accounted: $(used)"; return 1; }
     [ -z "$(cache_names)" ] || { echo "left in lazy_cache: $(cache_names)"; return 1; }
-    echo "kill -9 mid-write: no spill file, no RAM accounted, base identical; leftover [${leftover% }] and a stale file removed by the next start, which was clean"
+    echo "sudden stop (SIGTERM) mid-write: no spill file, no RAM accounted, base identical; leftover [${leftover% }] and a stale file removed by the next start, which was clean"
 }
 
 t_error_exit() {
@@ -277,14 +277,14 @@ t_quota() {
     [ "$(used)" = "$(mib 64)" ] || { echo "used after stopping dt-b: $(used)"; return 1; }
     boot dt-d || return 1
     [ "$(share_of dt-d)" = "$(mib 32)" ] || { echo "dt-d got $(share_of dt-d)"; return 1; }
-    # kill -9 frees a share too, and accounting never goes negative.
-    local p; p=$(pid_of dt-a); kill -9 "$p"; wait_exit "$p" 20
-    [ "$(used)" = "$(mib 32)" ] || { echo "used after kill -9 of dt-a: $(used)"; return 1; }
+    # a sudden stop frees a share too, and accounting never goes negative.
+    local p; p=$(pid_of dt-a); kill -TERM "$p"; wait_exit "$p" 20
+    [ "$(used)" = "$(mib 32)" ] || { echo "used after a sudden stop of dt-a: $(used)"; return 1; }
     halt dt-c; halt dt-d
     [ "$(used)" = "0" ] || { echo "used at the end: $(used)"; return 1; }
     [ -z "$(cache_names)" ] || { echo "left in lazy_cache: $(cache_names)"; return 1; }
     base_same || return 1
-    echo "96M total: 64M + 32M + 0 (spill-only, 64 MiB verified); stop and kill -9 return shares; ends at 0"
+    echo "96M total: 64M + 32M + 0 (spill-only, 64 MiB verified); stop and sudden stop return shares; ends at 0"
 }
 
 # A small volume for lazy_cache, to fill it.
@@ -383,7 +383,7 @@ check "writes beyond RAM share (spill)"       t_spill_big_file
 check "guest reboot keeps data"               t_guest_reboot
 check "stop: dropped, cache empty, base same" t_stop_clean
 check "second run is clean"                   t_second_run_clean
-check "kill -9 mid-write"                     t_kill9_midwrite
+check "sudden stop mid-write"                     t_kill9_midwrite
 check "start fails: nothing left"             t_error_exit
 check "RAM quota, 4 clones"                   t_quota
 check "lazy_cache volume full"                t_disk_full

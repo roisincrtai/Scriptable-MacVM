@@ -63,12 +63,25 @@ final class CLIRunner: NSObject {
             exit(0)
         }
 
-        for sig in [SIGINT, SIGTERM] {
+        // SIGINT (Ctrl-C): ask the guest to shut down; again to power off.
+        // SIGTERM / SIGHUP (kill, closed terminal, test harnesses): power the
+        // guest off at once through the framework and exit cleanly, so the
+        // framework's VM process ends normally instead of being killed with
+        // this one (no crash report on the host).  To the guest it is still
+        // a sudden power loss.  SIGKILL cannot be caught: never use it on
+        // `macvm run` -- use `kill -TERM` or `macvm stop --force`.
+        for sig in [SIGINT, SIGTERM, SIGHUP] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler { [weak self] in
                 guard let session = self?.session else { exit(0) }
-                log(session.stop() + " (again to power off)")
+                if sig == SIGINT {
+                    log(session.stop() + " (again to power off)")
+                } else {
+                    log(session.stop(force: true))
+                    // If the framework never reports the stop, leave anyway.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 15) { exit(0) }
+                }
             }
             source.resume()
             signalSources.append(source)
