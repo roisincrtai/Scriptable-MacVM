@@ -57,8 +57,13 @@ mkdir -p "$APP/Contents/Resources/freebsd-guest-agent"
 cp -L "$SRC/src/guest-agent/freebsd/macvm-guest-agent" "$SRC/src/guest-agent/freebsd/macvm_guest_agent" \
    "$APP/Contents/Resources/freebsd-guest-agent/"
 
-codesign --force --sign - "$APP/Contents/MacOS/macvm-guest-agent"
-codesign --force --sign - --entitlements "$SRC/macvm.entitlements" "$APP"
+# Ad-hoc by default: vmnet's shared network refuses an app signed with a
+# development identity that lacks the vmnet entitlement.  MACVM_SIGN_IDENTITY
+# picks another identity.  (An ad-hoc signature changes with every build, so
+# macOS asks again for privacy grants such as Documents access.)
+SIGN=${MACVM_SIGN_IDENTITY:--}
+codesign --force --sign "$SIGN" "$APP/Contents/MacOS/macvm-guest-agent"
+codesign --force --sign "$SIGN" --entitlements "$SRC/macvm.entitlements" "$APP"
 codesign --verify --strict "$APP"
 
 mkdir -p "$OUT/bin"

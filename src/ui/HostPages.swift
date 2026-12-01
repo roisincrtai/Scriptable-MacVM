@@ -82,6 +82,13 @@ struct NetworkView: View {
     @State private var newName = ""
     @State private var dnsText = AppDefaults.dns.joined(separator: ", ")
     @State private var dnsError: String?
+    @State private var fwVM = ""
+    @State private var fwGuest = ""
+    @State private var fwHost = ""
+    @State private var fwAll = false
+    @State private var fwUDP = false
+    @State private var fwTick = 0
+    @State private var fwSelection = Set<String>()
     private let bridges = bridgeableInterfaces()
     private let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
@@ -180,12 +187,88 @@ struct NetworkView: View {
             } header: {
                 Text("Addresses and reservations")
             }
+            Section {
+                let forwards = loaded.forwards ?? []
+                if forwards.isEmpty {
+                    Text("No port forwards. A forward relays ports of this Mac to ports of a VM, so services in the guests (SMB, NFS, iSCSI, SSH, ...) can be reached from the host. The target is a VM name or a host name, looked up at each connection, so a changed address is followed.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Table(forwards, selection: $fwSelection) {
+                        TableColumn("Protocol") { f in Text(f.protocolName.uppercased()) }.width(min: 50, ideal: 60)
+                        TableColumn("Host ports") { f in Text(f.hostText).font(.system(.body, design: .monospaced)) }.width(min: 110, ideal: 120)
+                        TableColumn("Target") { f in Text(f.vm) }.width(min: 80, ideal: 110)
+                        TableColumn("Guest ports") { f in Text(f.guestText).font(.system(.body, design: .monospaced)) }.width(min: 110, ideal: 120)
+                        TableColumn("Reachable from") { f in Text(f.bindAddress == "0.0.0.0" ? "all machines" : "this Mac") }.width(min: 80, ideal: 100)
+                        TableColumn("State") { f in
+                            Text(fwTick >= 0 ? PortForwarder.shared.state(of: f) : "").foregroundStyle(.secondary)
+                                .help("Now at \(PortForwarder.resolve(f.vm))")
+                        }
+                    }
+                    .frame(height: CGFloat(min(forwards.count, 6)) * 24 + 32)
+                    HStack {
+                        Spacer()
+                        Button("Remove") {
+                            for f in forwards where fwSelection.contains(f.key) {
+                                act { try PortForwarder.remove(hostPort: f.hostPort, udp: f.isUDP) }
+                            }
+                            fwSelection = []
+                            loaded = PrivateNetworkConfig.load()
+                        }
+                        .disabled(fwSelection.isEmpty)
+                    }
+                }
+                HStack {
+                    TextField("Target", text: $fwVM, prompt: Text("VM name or host name"))
+                    Menu("VMs") {
+                        ForEach(library.controllers.map(\.name).sorted(), id: \.self) { name in Button(name) { fwVM = name } }
+                    }
+                    .fixedSize()
+                }
+                Picker("Protocol", selection: $fwUDP) { Text("TCP").tag(false); Text("UDP").tag(true) }
+                    .pickerStyle(.segmented)
+                TextField("Guest ports", text: $fwGuest, prompt: Text("445 or 5000-5010"))
+                TextField("Host ports", text: $fwHost, prompt: Text(fwGuest.isEmpty ? "same as the guest ports" : fwGuest))
+                Toggle("Reachable from other machines", isOn: $fwAll)
+                    .help("Off: only this Mac can connect (127.0.0.1). On: every interface (0.0.0.0).")
+                HStack {
+                    Spacer()
+                    Button("Add Forward") {
+                        act {
+                            let (guest, count) = try PortForwarder.parseRange(fwGuest, what: "guest ports")
+                            var host = guest
+                            if !fwHost.trimmingCharacters(in: .whitespaces).isEmpty {
+                                let (h, n) = try PortForwarder.parseRange(fwHost, what: "host ports")
+                                guard n == 1 || n == count else { throw MacVMError("host ports must be as many as guest ports (\(count))") }
+                                host = h
+                            }
+                            return try PortForwarder.add(.init(vm: fwVM.trimmingCharacters(in: .whitespaces), guestPort: guest, hostPort: host,
+                                                               count: count == 1 ? nil : count,
+                                                               bind: fwAll ? "0.0.0.0" : nil, proto: fwUDP ? "udp" : nil))
+                        }
+                        loaded = PrivateNetworkConfig.load()
+                        fwGuest = ""; fwHost = ""
+                    }
+                    .disabled(fwVM.trimmingCharacters(in: .whitespaces).isEmpty || fwGuest.isEmpty)
+                }
+                if let message {
+                    Text(message).font(.caption).foregroundStyle(messageIsError ? .red : .secondary)
+                }
+            } header: {
+                Text("Port forwarding")
+            }
             }
         }
         .formStyle(.grouped)
         .navigationTitle("Network")
         .onAppear { load() }
-        .onReceive(timer) { _ in rows = PrivateNetwork.allocations() }
+        .onReceive(timer) { _ in
+            rows = PrivateNetwork.allocations()
+            fwTick += 1
+            // Forwards added elsewhere (CLI, scripts) show up without reopening the page.
+            let fresh = PrivateNetworkConfig.load().forwards
+            if fresh != loaded.forwards { loaded.forwards = fresh }
+        }
     }
 
     private func load() {
@@ -202,7 +285,10 @@ struct NetworkView: View {
     }
 
     private func apply() {
-        var c = PrivateNetworkConfig(subnet: loaded.subnet)
+        // Start from the saved settings so what this form does not show
+        // (mode, reservations, port forwards) is kept.
+        var c = PrivateNetworkConfig.load()
+        c.subnet = loaded.subnet
         c.rangeStart = rangeStart.isEmpty ? nil : rangeStart.trimmingCharacters(in: .whitespaces)
         c.rangeEnd = rangeEnd.isEmpty ? nil : rangeEnd.trimmingCharacters(in: .whitespaces)
         c.leaseSeconds = lease

@@ -74,6 +74,7 @@ final class CLIRunner: NSObject {
         }
 
         if !options.headless { makeWindow(session) }
+        PortForwarder.shared.start()
 
         let started: (Error?) -> Void = { error in
             if let error {

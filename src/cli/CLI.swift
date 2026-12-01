@@ -64,6 +64,13 @@ enum CLI {
                                              the private network (default 172.16.0.0/24) or
                                              bridged; apply when no VM is running
       network reserve MAC IP [--name N] | unreserve MAC
+      network forward add TARGET PORT[-LAST] [--host-port N[-M]] [--bind ADDR] [--udp]
+                                         relay host ports to a VM's ports (NAT port forwarding).
+                                         TARGET is a VM name or a host name, looked up at each
+                                         connection (a changed address is followed); a range maps
+                                         port by port; --bind 127.0.0.1 (default, this Mac) or
+                                         0.0.0.0 (reachable from other machines); applies at once
+      network forward remove HOSTPORT [--udp] | list
                                              DHCP reservation (a VM's MAC sets that VM's address)
       disk NAME attach URL [--ro] | detach URL
                                          a disk from an external NBD server (nbd://HOST[:PORT]/EXPORT
@@ -376,6 +383,42 @@ enum CLI {
         print("start it with: macvm start \(newName)")
     }
 
+    private static func networkForward(_ p: inout ArgParser) throws {
+        let action = p.next() ?? "list"
+        switch action {
+        case "add":
+            let target = try p.required("TARGET")
+            let (guest, count) = try PortForwarder.parseRange(try p.required("GUESTPORTS"), what: "GUESTPORTS")
+            var host = guest
+            if let v = try p.value("--host-port") {
+                let (h, n) = try PortForwarder.parseRange(v, what: "--host-port")
+                guard n == 1 || n == count else { throw MacVMError("--host-port range must have as many ports as GUESTPORTS (\(count))") }
+                host = h
+            }
+            let bind = try p.value("--bind")
+            let udp = p.flag("--udp")
+            try p.finish()
+            let f = PrivateNetworkConfig.Forward(vm: target, guestPort: guest, hostPort: host, count: count == 1 ? nil : count,
+                                                 bind: bind, proto: udp ? "udp" : nil)
+            print(try PortForwarder.add(f) + (AppClient.isAppRunning ? "" : "; applies when the app or macvm run starts"))
+        case "remove", "rm":
+            guard let host = Int(try p.required("HOSTPORT")) else { throw MacVMError("HOSTPORT must be a number") }
+            let udp = p.flag("--udp")
+            try p.finish()
+            print(try PortForwarder.remove(hostPort: host, udp: udp))
+        case "list", "show":
+            try p.finish()
+            let list = PrivateNetworkConfig.load().forwards ?? []
+            if list.isEmpty { return print("no port forwards") }
+            print("PROTO\tHOST\tTARGET\tGUEST PORTS\tNOW AT")
+            for f in list {
+                print("\(f.protocolName)\t\(f.bindAddress):\(f.hostText)\t\(f.vm)\t\(f.guestText)\t\(PortForwarder.resolve(f.vm))")
+            }
+        default:
+            throw MacVMError("network forward actions: add TARGET GUESTPORTS [--host-port N[-M]] [--bind ADDR] [--udp], remove HOSTPORT [--udp], list")
+        }
+    }
+
     private static func network(_ p: inout ArgParser) throws {
         let action = p.next() ?? "show"
         switch action {
@@ -425,6 +468,8 @@ enum CLI {
             let mac = try p.required("MAC")
             try p.finish()
             print(try PrivateNetwork.unreserve(mac: mac))
+        case "forward", "forwards":
+            try networkForward(&p)
         default:
             throw MacVMError("network actions: show [--json], set [--subnet CIDR] [--range FIRST-LAST] [--lease SECONDS] [--dns IP,IP|auto] [--mode nat|bridged[:IFACE]], reserve MAC IP [--name N], unreserve MAC")
         }

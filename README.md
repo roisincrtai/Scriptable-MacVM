@@ -96,6 +96,9 @@ $M network show                         # mode, subnet, DHCP, every VM's address
 $M network set --mode nat|bridged[:en0] # for all VMs
 $M network set --subnet 172.16.5.0/24 --range 172.16.5.10-172.16.5.99 --lease 3600
 $M network reserve aa:bb:cc:dd:ee:ff 172.16.0.50 --name printer
+$M network forward add dev 445 --host-port 1445   # host 127.0.0.1:1445 → dev:445
+$M network forward add dev 5000-5010 --bind 0.0.0.0 --udp
+$M network forward list | remove 1445
 echo "$PASSWORD" | $M account dev set admin   # guest account macvm logs in with
 ```
 
@@ -130,7 +133,14 @@ router (NAT to the outside) and the DNS server. macvm's own DHCP server gives
 each VM a fixed address from the range, kept in its `vm.yaml`; reservations
 pin addresses for other MAC addresses, and unknown devices get free
 addresses from the range. VMs reach each other and the outside; nothing
-outside can reach them.
+outside can reach them, except through port forwards.
+
+Port forwards relay ports of the host to ports of a VM (single ports or
+ranges, TCP or UDP), for this Mac only (127.0.0.1) or for other machines too
+(0.0.0.0). The target is a VM name or a host name, looked up at each
+connection, so a changed address is followed. They are set in the Network
+page or with `network forward`, kept in `network.yaml`, and applied at once
+by the process running the VMs.
 
 With Bridged, every VM is on the chosen host interface's network. That needs
 Apple's `com.apple.vm.networking` entitlement in the build.

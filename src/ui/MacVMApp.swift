@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Also needed when the binary is started from a terminal.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        PortForwarder.shared.start()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -55,6 +56,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
+
+    /// Dock icon clicked: with no window on screen, bring back the display of
+    /// every running VM, or the library window when none runs.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if flag { return true }
+        let running = LibraryModel.shared.controllers.filter { $0.isRunningHere }
+        if running.isEmpty {
+            showLibrary()
+        } else {
+            for c in running { c.showDisplay() }
+        }
+        return false
+    }
+
+    /// Dock icon menu: a "Show" item per running VM and the library.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        for c in LibraryModel.shared.controllers where c.isRunningHere {
+            let item = NSMenuItem(title: "Show \(c.name)", action: #selector(showVM(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = c.id
+            menu.addItem(item)
+        }
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
+        let lib = NSMenuItem(title: "Show Library", action: #selector(showLibraryItem(_:)), keyEquivalent: "")
+        lib.target = self
+        menu.addItem(lib)
+        return menu
+    }
+
+    @objc private func showVM(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let c = LibraryModel.shared.controller(id) else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        c.showDisplay()
+    }
+
+    @objc private func showLibraryItem(_ sender: NSMenuItem) { showLibrary() }
+
+    private func showLibrary() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let w = NSApp.windows.first(where: { $0.identifier?.rawValue.hasPrefix("library") == true && $0.isVisible }) {
+            w.makeKeyAndOrderFront(nil)
+        } else {
+            LibraryModel.shared.openLibraryWindow?()
+        }
+    }
 }
 
 /// Window › Activity Log: the selected VM's log in its own window.
@@ -63,10 +110,18 @@ private struct ActivityMenuItem: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        // Menu items live as long as the app: keep a way to reopen the
+        // library window after it was closed (Dock icon, Dock menu).
+        let _ = installOpener()
         Button("Activity Log") {
             let id = library.snapshotSelection?.0.id ?? library.controller(library.selection)?.id
             if let id { openWindow(id: "activity", value: id) }
         }
         .keyboardShortcut("l", modifiers: [.command, .option])
+    }
+
+    private func installOpener() {
+        let open = openWindow
+        DispatchQueue.main.async { LibraryModel.shared.openLibraryWindow = { open(id: "library") } }
     }
 }

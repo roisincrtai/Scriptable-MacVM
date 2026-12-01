@@ -6,6 +6,8 @@ final class LibraryModel: ObservableObject {
     static let shared = LibraryModel()
 
     @Published private(set) var controllers: [VMController] = []
+    /// Opens a library window (set by the app menu commands).
+    var openLibraryWindow: (() -> Void)?
     @Published var selection: String?
     @Published var showCreate = false
     /// Rename / delete / create-VM request from the tree or a detail page.

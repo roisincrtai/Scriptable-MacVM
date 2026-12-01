@@ -26,6 +26,8 @@ struct PrivateNetworkConfig: Codable, Equatable {
     var mode = "nat"
     /// Host interface for bridged mode (BSD name, e.g. en0).
     var bridgeInterface: String?
+    /// Host ports relayed to VM ports (NAT port forwarding, PortForwarder).
+    var forwards: [Forward]?
 
     /// Network settings for a new VM, keeping `dns`.
     func newVMNetwork(dns: [String]?) -> NetworkSettings? {
@@ -149,6 +151,19 @@ struct PrivateNetworkConfig: Codable, Equatable {
         }
         guard (60...(7 * 86_400)).contains(leaseSeconds) else { throw MacVMError("lease time must be 60 s … 7 days") }
         for d in dns ?? [] where PrivateNetwork.parse(d) == nil { throw MacVMError("\(d) is not an IPv4 address") }
+        var used: [ClosedRange<Int>] = [], usedUDP: [ClosedRange<Int>] = []
+        for f in forwards ?? [] {
+            guard !f.vm.trimmingCharacters(in: .whitespaces).isEmpty else { throw MacVMError("a forward needs a VM or host name") }
+            guard (1...PortForwarder.maxRange).contains(f.ports) else { throw MacVMError("a forward covers 1 … \(PortForwarder.maxRange) ports") }
+            guard f.hostRange.lowerBound >= 1, f.hostRange.upperBound <= 65535,
+                  f.guestRange.lowerBound >= 1, f.guestRange.upperBound <= 65535 else { throw MacVMError("forward ports must be 1 … 65535") }
+            guard f.proto == nil || f.proto == "tcp" || f.proto == "udp" else { throw MacVMError("forward protocol must be tcp or udp") }
+            guard PrivateNetwork.parse(f.bindAddress) != nil else { throw MacVMError("forward bind address \(f.bindAddress) is not an IPv4 address") }
+            if let clash = (f.isUDP ? usedUDP : used).first(where: { $0.overlaps(f.hostRange) }) {
+                throw MacVMError("host ports \(f.protocolName) \(f.hostText) overlap \(PrivateNetworkConfig.Forward.text(clash))")
+            }
+            if f.isUDP { usedUDP.append(f.hostRange) } else { used.append(f.hostRange) }
+        }
     }
 }
 
@@ -621,6 +636,15 @@ enum NetworkReport {
             "  DNS:       \((c.dns ?? []).joined(separator: ", "))",
             "  mode:      \(c.mode == "bridged" ? "bridged to \(c.bridgeInterface ?? bridgeableInterfaces().first?.id ?? "?")" : "NAT")",
             "  settings:  \(PrivateNetworkConfig.url.path)",
+        ]
+        let forwards = c.forwards ?? []
+        if !forwards.isEmpty {
+            lines.append("  forwards:")
+            for f in forwards {
+                lines.append("    \(f.summary)  (now \(PortForwarder.resolve(f.vm)))")
+            }
+        }
+        lines += [
             "",
             "NAME\tMAC\tADDRESS\tKIND\tSTATUS",
         ]
