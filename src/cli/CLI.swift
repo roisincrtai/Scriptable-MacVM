@@ -910,6 +910,12 @@ enum CLI {
 
     private static func run(_ p: inout ArgParser) throws {
         let name = try p.required("NAME")
+        // One macvm at a time: a `run` process is a second VM host with its
+        // own window, Dock icon and network.  While the app runs, VMs belong
+        // to it (macvm start NAME).
+        if AppClient.isAppRunning && ProcessInfo.processInfo.environment["MACVM_ALLOW_RUN_WITH_APP"] != "1" {
+            throw MacVMError("Scriptable MacVM is running: start the VM in the app with `macvm start \(name)` (macvm run is for when the app is not running)")
+        }
         var options = CLIRunner.Options()
         options.headless = p.flag("--headless")
         options.recovery = p.flag("--recovery")

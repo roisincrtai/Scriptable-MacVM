@@ -214,7 +214,7 @@ Apple's `com.apple.vm.networking` entitlement in the build.
 AI agents: [doc/ai/skill-scriptable-macvm.md](doc/ai/skill-scriptable-macvm.md) explains how to use macvm for testing.
 
 
-Stopping a `macvm run` process: Ctrl-C (SIGINT) asks the guest to shut down, a second Ctrl-C powers it off; SIGTERM or SIGHUP power it off at once and exit cleanly (a sudden power loss for the guest, no crash on the host). Never use `kill -9` on it: that also kills the framework's VM process.
+`macvm run` runs a VM in its own process and only when the app is not running; while the app runs, VMs are started in it (`macvm start`), and only one app instance runs at a time. Stopping a `macvm run` process: Ctrl-C (SIGINT) asks the guest to shut down, a second Ctrl-C powers it off; SIGTERM or SIGHUP power it off at once and exit cleanly (a sudden power loss for the guest, no crash on the host). Never use `kill -9` on it: that also kills the framework's VM process.
 
 ## The development interface
 

@@ -31,6 +31,19 @@ struct MacVMApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // A single instance: if MacVM already runs (from any copy of the
+        // app), bring it forward and quit this one.
+        let me = ProcessInfo.processInfo.processIdentifier
+        let ids = [Bundle.main.bundleIdentifier ?? "com.cetuslab.macvm"]
+        if let other = NSWorkspace.shared.runningApplications.first(where: {
+            $0.processIdentifier != me && ids.contains($0.bundleIdentifier ?? "") && !$0.isTerminated
+        }) {
+            other.activate()
+            exit(0)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Also needed when the binary is started from a terminal.
         NSApp.setActivationPolicy(.regular)
