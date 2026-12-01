@@ -1,6 +1,20 @@
 import Darwin
 import Foundation
 
+/// A disk the NBD server can export: a qcow2 disk, or a disposable
+/// clone's cached snapshot.
+protocol BlockDevice: AnyObject {
+    var size: UInt64 { get }
+    var readOnly: Bool { get }
+    var clusterSize: Int { get }
+    func read(into buffer: UnsafeMutableRawPointer, offset: UInt64, length: Int) throws
+    func write(from buffer: UnsafeRawPointer, offset: UInt64, length: Int) throws
+    func discard(offset: UInt64, length: UInt64, zeroPartial: Bool) throws
+    func flush() throws
+}
+
+extension QCOW2Disk: BlockDevice {}
+
 /// Minimal in-process NBD server that exposes qcow2 images to
 /// Virtualization.framework's NBD client over a private Unix socket.
 /// (The framework boots only RAW images, host block devices, or NBD; this
@@ -21,13 +35,13 @@ final class NBDServer {
     private static let EIO_: UInt32 = 5, EINVAL_: UInt32 = 22, ENOSPC_: UInt32 = 28, ENOTSUP_: UInt32 = 95
 
     let path: String
-    private let exports: [String: QCOW2Disk]
+    private let exports: [String: BlockDevice]
     private let defaultExport: String
     private var server: UnixServer?
     /// Called (on a server thread) for unexpected I/O errors.
     var onError: ((String) -> Void)?
 
-    init(path: String, exports: [String: QCOW2Disk], defaultExport: String) {
+    init(path: String, exports: [String: BlockDevice], defaultExport: String) {
         self.path = path
         self.exports = exports
         self.defaultExport = defaultExport
@@ -65,7 +79,7 @@ final class NBDServer {
         }
     }
 
-    private func transmissionFlags(_ image: QCOW2Disk) -> UInt16 {
+    private func transmissionFlags(_ image: BlockDevice) -> UInt16 {
         // HAS_FLAGS | SEND_FLUSH | SEND_FUA | SEND_TRIM | SEND_WRITE_ZEROES | CAN_MULTI_CONN
         var flags: UInt16 = 1 | 4 | 8 | 32 | 64 | 256
         if image.readOnly { flags |= 2 }
@@ -73,7 +87,7 @@ final class NBDServer {
     }
 
     /// Returns the export to serve, or nil if the client aborted.
-    private func negotiate(_ io: NBDIO) throws -> QCOW2Disk? {
+    private func negotiate(_ io: NBDIO) throws -> BlockDevice? {
         try io.write64(NBDServer.nbdMagic)
         try io.write64(NBDServer.optMagic)
         try io.write16(1 | 2)                          // FIXED_NEWSTYLE | NO_ZEROES
@@ -150,7 +164,7 @@ final class NBDServer {
 
     // MARK: Transmission
 
-    private func transmit(_ io: NBDIO, _ image: QCOW2Disk) throws {
+    private func transmit(_ io: NBDIO, _ image: BlockDevice) throws {
         var buffer = Data(count: NBDServer.maxRequest)
         while true {
             let header = try io.read(28)

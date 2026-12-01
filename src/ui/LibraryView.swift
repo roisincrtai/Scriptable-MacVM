@@ -5,6 +5,7 @@ struct LibraryView: View {
 
     static let hardwareID = "macvm:hardware"
     static let networkID = "macvm:network"
+    static let machinesID = "macvm:machines"
 
     @State private var vmsExpanded = true
 
@@ -29,6 +30,7 @@ struct LibraryView: View {
                     }
                 } label: {
                     Label("Virtual Machines", systemImage: "square.stack.3d.up")
+                        .tag(LibraryView.machinesID)
                 }
             }
             .navigationSplitViewColumnWidth(min: 230, ideal: 270)
@@ -59,6 +61,8 @@ struct LibraryView: View {
             HardwareView()
         case LibraryView.networkID:
             NetworkView()
+        case LibraryView.machinesID:
+            MachinesOverview()
         default:
             if let (controller, snap) = library.snapshotSelection {
                 SnapshotDetailView(controller: controller, snapshotName: snap)
@@ -227,6 +231,8 @@ private struct SnapshotTreeNode: View {
         .contextMenu {
             Button("Create VM…") { library.action = .cloneSnapshot(controller, snapshot.name) }
                 .disabled(!controller.installed)
+            Button("Create Disposable Clone…") { library.action = .disposableClone(controller, snapshot.name) }
+                .disabled(!controller.installed)
             Divider()
             Button("Rename…") { library.action = .renameSnapshot(controller, snapshot.name) }
             Button("Delete…", role: .destructive) { library.action = .deleteSnapshot(controller, snapshot.name) }
@@ -239,8 +245,10 @@ private struct SidebarRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: controller.settings?.linked == nil ? "desktopcomputer" : "link")
+            Image(systemName: controller.settings?.disposable != nil ? "flame"
+                  : controller.settings?.linked == nil ? "desktopcomputer" : "link")
                 .foregroundStyle(.secondary)
+                .help(controller.settings?.kindName ?? "")
             VStack(alignment: .leading, spacing: 2) {
                 Text(controller.name)
                     .lineLimit(1)

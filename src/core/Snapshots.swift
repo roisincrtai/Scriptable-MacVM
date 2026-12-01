@@ -158,7 +158,18 @@ struct SnapshotStore {
         }
     }
 
+    /// A disposable clone reads its snapshot itself: the snapshot must stay
+    /// (and keep its contents) while the clone exists.
+    func refuseIfDisposableUsers(_ name: String) throws {
+        let users = VMOps.disposableUsers(of: bundle, snapshot: name)
+        if !users.isEmpty {
+            throw MacVMError("disposable clone\(users.count > 1 ? "s" : "") \(users.map(\.name).joined(separator: ", ")) "
+                             + "run\(users.count > 1 ? "" : "s") on snapshot \"\(name)\": delete \(users.count > 1 ? "them" : "it") first")
+        }
+    }
+
     func delete(_ name: String, disks: [QCOW2Disk]) throws {
+        try refuseIfDisposableUsers(name)
         for disk in disks where disk.hasSnapshot(name) {
             try disk.deleteSnapshot(name)
             try disk.image.reclaimFreeSpace()          // the host gets the space back now

@@ -10,6 +10,8 @@
 //   MacVMWire           framing + message types shared by the two.
 //   MacVMYAML           self-contained YAML 1.2 parser / emitter / Codable
 //                       (vm.yaml); tested by tests/MacVMYAMLTests.
+//   MacVMBlockCache     RAM + spill-file block cache of disposable clones;
+//                       tested by tests/MacVMBlockCacheTests.
 //
 // Self-contained: no dependencies outside the macOS SDK.  Build with
 // ./build.sh, which assembles and signs MacVM.app (swift build alone
@@ -34,9 +36,18 @@ let package = Package(
             dependencies: ["MacVMYAML"],
             path: "tests/MacVMYAMLTests"
         ),
+        .target(
+            name: "MacVMBlockCache",
+            path: "src/blockcache"
+        ),
+        .testTarget(
+            name: "MacVMBlockCacheTests",
+            dependencies: ["MacVMBlockCache"],
+            path: "tests/MacVMBlockCacheTests"
+        ),
         .executableTarget(
             name: "macvm",
-            dependencies: ["MacVMWire", "MacVMYAML"],
+            dependencies: ["MacVMWire", "MacVMYAML", "MacVMBlockCache"],
             path: "src",
             sources: ["ui", "cli", "core"],
             linkerSettings: [

@@ -10,6 +10,9 @@ struct HardwareView: View {
     @State private var memoryGB = AppDefaults.memoryGB
     @State private var diskGB = AppDefaults.diskGB
     @State private var display = AppDefaults.display
+    @State private var cache = DisposableCacheConfig.load()
+    @State private var cacheUsed = 0
+    private let cacheTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     private var maxCPUs: Int { min(VZVirtualMachineConfiguration.maximumAllowedCPUCount, ProcessInfo.processInfo.processorCount) }
     private var maxMemoryGB: Int {
@@ -50,9 +53,37 @@ struct HardwareView: View {
             } header: {
                 Text("New virtual machines")
             }
+            Section {
+                Stepper("All disposable clones: \(cacheGB(cache.totalBytes)) GB", value: Binding(
+                    get: { Int(cache.totalBytes >> 30) },
+                    set: { cache.totalBytes = UInt64(max(0, $0)) << 30; saveCache() }), in: 0...max(1, maxMemoryGB))
+                Stepper("Each disposable clone: at most \(cacheGB(cache.perVMBytes)) GB", value: Binding(
+                    get: { Int(cache.perVMBytes >> 30) },
+                    set: { cache.perVMBytes = UInt64(max(0, $0)) << 30; saveCache() }), in: 0...max(1, maxMemoryGB))
+                LabeledContent("In use now", value: formatBytes(UInt64(cacheUsed)))
+            } header: {
+                Text("RAM for disposable clones")
+            } footer: {
+                Text("A disposable clone keeps the guest's writes in RAM up to its share; beyond that, in a temporary file "
+                     + "in \(LazyCache.directory.lastPathComponent)/ that is deleted when it stops. A clone started when the "
+                     + "total is used up gets no RAM and uses only the file.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .navigationTitle("Hardware")
+        .onAppear { cacheUsed = LazyCache.pool.used() }
+        .onReceive(cacheTimer) { _ in cacheUsed = LazyCache.pool.used() }
+    }
+
+    private func cacheGB(_ bytes: UInt64) -> String {
+        bytes % (1 << 30) == 0 ? "\(bytes >> 30)" : String(format: "%.2f", Double(bytes) / Double(1 << 30))
+    }
+
+    private func saveCache() {
+        try? cache.save()
+        cache = DisposableCacheConfig.load()
     }
 
     private func hostChip() -> String {

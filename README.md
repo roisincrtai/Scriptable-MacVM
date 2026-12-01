@@ -59,9 +59,12 @@ another).
 A linked clone's folder holds only `vm.yaml` (with a `linked:` entry naming
 its parent VM, the snapshot it runs on, and the VM whose disk files hold its
 data) and `nvram.bin`: its disks are heads inside the base VM's qcow2 files.
+A disposable clone's folder is the same, with a `disposable:` entry instead.
 
 `network.yaml` in the library root holds the network settings shared by all
-VMs.
+VMs; `cache.yaml` the RAM limits of disposable clones; `lazy_cache/` is
+where their caches spill (files there are deleted as soon as they are
+created, see below).
 
 macOS restore images download to `~/Downloads`, resumably, and are reused.
 
@@ -90,6 +93,9 @@ $M snapshot dev save before --live      # VM running: memory included
 $M snapshot dev restore clean
 $M start dev --resume before            # continue from a live snapshot
 $M clone dev dev2 --snapshot clean      # linked VM on a snapshot (dev may run)
+$M clone dev tmp --snapshot clean --disposable   # disposable clone: changes dropped at every stop
+$M cache set --total 4G --per-vm 1G     # RAM for disposable clones' write caches
+$M machines [--json]                    # every VM and snapshot: type, CPUs, disks, host space, state
 $M rename dev2 dev-b; $M delete dev-b
 $M snapshot dev rename clean base-clean
 $M network show                         # mode, subnet, DHCP, every VM's address
@@ -103,8 +109,11 @@ echo "$PASSWORD" | $M account dev set admin   # guest account macvm logs in with
 ```
 
 The app's sidebar has three roots sharing one detail pane: **Hardware**,
-**Network** and **Virtual Machines**. Virtual Machines is a tree: each VM
-holds its snapshots, and each snapshot holds the linked VMs made from it.
+**Network** and **Virtual Machines**. Selecting Virtual Machines shows a
+sortable table of every VM and snapshot (type, CPUs, disks, host space,
+state); double-click opens one. Below it is a tree: each VM
+holds its snapshots, and each snapshot holds the linked and disposable
+clones made from it.
 Runs of three or more snapshots fold into one node. A VM node starts as a
 VM; a snapshot node offers Create VM. Both can be renamed and deleted. A
 VM's activity log is on its page and in its own window (Window › Activity
@@ -122,6 +131,22 @@ share every cluster it has not changed, and its snapshots are stored there
 too. A VM with linked clones cannot be deleted or moved while they exist;
 deleting a linked VM gives its data back. A live snapshot's memory state
 belongs to the source's hardware identity, so a linked VM boots afresh.
+
+A disposable clone is made the same way (Create VM › Disposable clone, or
+`clone --disposable`) and is a machine of its own in the same sense, but
+writes no disk file at all. It reads its snapshot's clusters (read-only, no
+lock: they never change while the snapshot exists) and keeps the guest's
+writes in a block cache: in RAM up to its share (most recently and often
+used blocks first), the rest in a temporary file in `lazy_cache/`, created
+only when needed and unlinked at once, so it disappears even if macvm
+crashes. When the VM stops, everything it wrote is dropped and its RAM
+share goes back to the pool; the next start begins at the snapshot again
+(the computer name is set at every boot). A reboot inside the guest keeps
+the data. The RAM pool (default 4 GB for all disposable clones together,
+at most 1 GB each; Hardware page or `cache set`) is shared by every macvm
+process; a clone started when it is used up runs on the file alone.
+While a disposable clone exists, its snapshot cannot be deleted or
+replaced; it cannot itself be snapshotted, suspended or given disks.
 
 ### Network
 
@@ -141,6 +166,10 @@ ranges, TCP or UDP), for this Mac only (127.0.0.1) or for other machines too
 connection, so a changed address is followed. They are set in the Network
 page or with `network forward`, kept in `network.yaml`, and applied at once
 by the process running the VMs.
+
+One process owns the private network (normally the app). A `macvm run`
+started while another process has it runs that VM on the framework's own
+NAT instead (its own DHCP: no fixed address, no port forwards).
 
 With Bridged, every VM is on the chosen host interface's network. That needs
 Apple's `com.apple.vm.networking` entitlement in the build.
@@ -264,10 +293,11 @@ All three speak newline-delimited JSON, one request per connection
 ## Tests
 
 ```bash
-swift test --scratch-path build/swiftpm          # YAML library
+swift test --scratch-path build/swiftpm          # YAML library, disposable clones' block cache
 $M debug qcow2 selftest /tmp/q --rounds 600      # random I/O and snapshots against a shadow copy
 $M debug qcow2 check FILE
 MACVM=$M BASE=dev SNAP=clean tests/product/macvm-tests.sh [--offline]
+MACVM=$M MACVM_HOME=/tmp/lib BASE=lin SNAP=clean tests/product/disposable-tests.sh
 ```
 
 `tests/product/macvm-tests.sh` tests the product through the CLI: linked
@@ -276,3 +306,8 @@ delete, network settings, reservations and the global mode, guest accounts;
 and, booting linked clones of `BASE`: DHCP, NAT and computer name, two VMs on
 the private network, pause/resume and suspend/resume timing, live snapshots,
 concurrent writes into the shared image, and the image check afterwards.
+`tests/product/disposable-tests.sh` boots disposable clones of a Linux VM
+with `macvm run` in a test library and checks that the base's files stay
+byte-identical (heavy writes, kill -9 mid-write, a full `lazy_cache`
+volume), that nothing is left in `lazy_cache`, the RAM accounting with
+several clones, refusals, the machines table, and that each run starts clean.

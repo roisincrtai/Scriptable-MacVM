@@ -25,6 +25,7 @@ enum VMOps {
 
     /// Disk snapshot of a stopped VM.
     static func saveSnapshot(_ bundle: VMBundle, name: String, force: Bool) throws {
+        if force { try SnapshotStore(bundle: bundle).refuseIfDisposableUsers(name) }   // before opening any disk
         try withLock(bundle, "snapshot") {
             let store = SnapshotStore(bundle: bundle)
             let disks = try store.openDisks()
@@ -55,6 +56,7 @@ enum VMOps {
     static func deleteSnapshot(_ bundle: VMBundle, name: String, disks: [QCOW2Disk]? = nil) throws {
         let store = SnapshotStore(bundle: bundle)
         guard store.exists(name) else { throw MacVMError("no snapshot named \"\(name)\"") }
+        try store.refuseIfDisposableUsers(name)
         if let disks {
             try store.delete(name, disks: disks)
         } else {
@@ -79,6 +81,8 @@ enum VMOps {
             try c.update { s in
                 if s.linked?.parent == bundle.name { s.linked?.parent = newName }
                 if s.linked?.storage == bundle.name { s.linked?.storage = newName }
+                if s.disposable?.parent == bundle.name { s.disposable?.parent = newName }
+                if s.disposable?.storage == bundle.name { s.disposable?.storage = newName }
             }
         }
     }
@@ -110,8 +114,18 @@ enum VMOps {
                 if let i = s.snapshots?.firstIndex(where: { $0.name == old }) { s.snapshots?[i].name = new }
             }
             for c in linkedChildren(of: bundle) {
-                try c.update { s in if s.linked?.snapshot == old { s.linked?.snapshot = new } }
+                try c.update { s in
+                    if s.linked?.snapshot == old { s.linked?.snapshot = new }
+                    if s.disposable?.snapshot == old, let entry = s.disposable?.entry {
+                        // The snapshot's entry in the image files was renamed above.
+                        s.disposable?.snapshot = new
+                        s.disposable?.entry = entry == old ? new : String(entry.dropLast(old.count)) + new
+                    }
+                }
             }
+        }
+        if let users = disposableUsers(of: bundle, snapshot: old).filter({ BundleLock.holder($0) != nil }).first {
+            throw MacVMError("disposable clone \(users.name) is running on \"\(old)\": stop it first")
         }
         if let disks { try body(disks) } else { try withLock(bundle, "snapshot") { try body(try store.openDisks()) } }
     }
@@ -187,14 +201,99 @@ enum VMOps {
         }
     }
 
-    /// VMs cloned from `bundle` (its children in the VM tree).
-    static func linkedChildren(of bundle: VMBundle) -> [VMBundle] {
-        siblings(of: bundle).filter { (try? $0.loadSettings())?.linked?.parent == bundle.name }
+    /// Creates disposable clone `name` of `source` at its snapshot
+    /// `snapshot`.  Nothing is written to any disk file, now or when it
+    /// runs: its folder holds vm.yaml and NVRAM, and each run reads the
+    /// snapshot and keeps its writes in a block cache that is dropped when
+    /// it stops.  Otherwise it is a machine of its own like a linked clone
+    /// (machine identifier, MAC address, NAT address, computer name — set
+    /// at every boot, since nothing persists).  `source` may be running.
+    @discardableResult
+    static func cloneDisposable(_ source: VMBundle, snapshot: String, name: String, hostname: String? = nil) throws -> VMSettings {
+        try Library.validate(name: name)
+        let dest = source.sibling(name)
+        guard !FileManager.default.fileExists(atPath: dest.url.path) else {
+            throw MacVMError("\(dest.url.path) already exists")
+        }
+        let host = hostname ?? name
+        guard isHostname(host) else {
+            throw MacVMError("computer names may use letters, digits and '-' (got \"\(host)\")")
+        }
+        let src = try source.loadSettings()
+        guard src.installed == true else { throw MacVMError("\(source.name) is not installed yet") }
+        guard src.disposable == nil else { throw MacVMError("\(source.name) is a disposable clone: it has no snapshots") }
+        let meta = try SnapshotStore(bundle: source).meta(snapshot)
+        let store = source.storage(src)
+        let entry = src.linked.map { "\($0.head)@\(snapshot)" } ?? snapshot
+        // Read-only: the snapshot must be in every disk it covers.
+        let count = meta.diskCount ?? src.diskSizes.count
+        let sizes = try (0..<count).map { i in try QCOW2SnapshotReader(url: store.diskURL(i), entry: entry).size }
+        guard !sizes.isEmpty else { throw MacVMError("snapshot \"\(snapshot)\" has no disks") }
+
+        do {
+            try dest.createDirectory()
+            let nvram = SnapshotStore(bundle: source).directory(snapshot).appendingPathComponent(source.auxStorageURL.lastPathComponent)
+            try copyFileData(FileManager.default.fileExists(atPath: nvram.path) ? nvram : source.auxStorageURL,
+                             to: dest.auxStorageURL)
+            var s = src
+            s.macAddress = VZMACAddress.randomLocallyAdministered().string
+            s.machineIdentifier = src.usesGenericPlatform ? VZGenericMachineIdentifier().dataRepresentation
+                                              : VZMacMachineIdentifier().dataRepresentation
+            s.snapshots = nil
+            s.pendingHostname = host
+            s.network = PrivateNetworkConfig.load().newVMNetwork(dns: src.network?.dns)
+            s.diskBytes = sizes[0]
+            s.extraDiskBytes = sizes.count > 1 ? Array(sizes.dropFirst()) : nil
+            if let v = meta.cpuCount { s.cpuCount = v }
+            if let v = meta.memoryBytes { s.memoryBytes = v }
+            if let v = meta.displayWidth { s.displayWidth = v }
+            if let v = meta.displayHeight { s.displayHeight = v }
+            s.shares = meta.shares.isEmpty ? nil : meta.shares
+            s.linked = nil
+            s.disposable = DisposableClone(parent: source.name, snapshot: snapshot, storage: store.name, entry: entry)
+            try dest.save(s)
+            if src.usesGenericPlatform, FileManager.default.fileExists(atPath: source.seedURL.path) {
+                try copyFileData(source.seedURL, to: dest.seedURL)
+                chmod(dest.seedURL.path, 0o600)
+            }
+            try PrivateNetwork.ensureAddress(dest)
+            return try dest.loadSettings()
+        } catch {
+            try? FileManager.default.removeItem(at: dest.url)
+            throw error
+        }
     }
 
-    /// Every VM whose disks live in `bundle`'s image files.
+    /// Puts a disposable clone's NVRAM back to its snapshot's (each run
+    /// starts from the snapshot).
+    static func resetDisposableNVRAM(_ bundle: VMBundle, _ d: DisposableClone) throws {
+        let parent = bundle.sibling(d.parent)
+        let saved = SnapshotStore(bundle: parent).directory(d.snapshot).appendingPathComponent(bundle.auxStorageURL.lastPathComponent)
+        let source = FileManager.default.fileExists(atPath: saved.path) ? saved : parent.auxStorageURL
+        guard FileManager.default.fileExists(atPath: source.path) else { return }
+        try copyFileData(source, to: bundle.auxStorageURL)
+    }
+
+    /// VMs cloned from `bundle` (its children in the VM tree), linked or disposable.
+    static func linkedChildren(of bundle: VMBundle) -> [VMBundle] {
+        siblings(of: bundle).filter { (try? $0.loadSettings())?.origin?.parent == bundle.name }
+    }
+
+    /// Every VM whose disks live in `bundle`'s image files (linked clones,
+    /// and disposable clones reading its snapshots).
     static func linkedDependents(of bundle: VMBundle) -> [VMBundle] {
-        siblings(of: bundle).filter { (try? $0.loadSettings())?.linked?.storage == bundle.name }
+        siblings(of: bundle).filter {
+            let s = try? $0.loadSettings()
+            return s?.linked?.storage == bundle.name || s?.disposable?.storage == bundle.name
+        }
+    }
+
+    /// Disposable clones running on `bundle`'s snapshot `snapshot`.
+    static func disposableUsers(of bundle: VMBundle, snapshot: String) -> [VMBundle] {
+        siblings(of: bundle).filter {
+            guard let d = (try? $0.loadSettings())?.disposable else { return false }
+            return d.parent == bundle.name && d.snapshot == snapshot
+        }
     }
 
     private static func siblings(of bundle: VMBundle) -> [VMBundle] {
@@ -209,10 +308,12 @@ enum VMOps {
     /// cloned from cannot be deleted while those clones exist.
     static func deleteVM(_ bundle: VMBundle) throws {
         if let child = linkedChildren(of: bundle).first ?? linkedDependents(of: bundle).first {
-            throw MacVMError("\(child.name) is a linked clone of \(bundle.name): delete it first")
+            let kind = (try? child.loadSettings())?.kindName ?? "linked clone"
+            throw MacVMError("\(child.name) is a \(kind) of \(bundle.name): delete it first")
         }
         let linked = try withLock(bundle, "delete") { () -> Bool in
             let s = try bundle.loadSettings()
+            if s.disposable != nil { return true }          // nothing in any disk file
             if s.linked != nil {
                 for disk in try bundle.openDisks(s) {
                     for snap in s.snapshots ?? [] where disk.hasSnapshot(snap.name) { try disk.deleteSnapshot(snap.name) }
@@ -279,6 +380,7 @@ enum VMOps {
         return try withLock(bundle, "settings") {
             var s = try bundle.loadSettings()
             guard s.linked == nil else { throw MacVMError("\(bundle.name) is a linked clone: its disks live in \(s.linked!.storage)") }
+            guard s.disposable == nil else { throw MacVMError("\(bundle.name) is a disposable clone: it keeps no disks") }
             let index = s.diskSizes.count
             let bytes = UInt64(gigabytes) << 30
             try QCOW2Image.create(at: bundle.diskURL(index), size: bytes)
@@ -323,6 +425,11 @@ enum VMOps {
             let settings = try bundle.loadSettings()
             if let link = settings.linked {
                 throw MacVMError("\(bundle.name) is a linked clone: compact \(link.storage), whose files hold its disks")
+            }
+            if settings.disposable != nil { throw MacVMError("\(bundle.name) is a disposable clone: it has no disks") }
+            // A disposable clone in another process reads the snapshots' clusters without a lock.
+            for d in linkedDependents(of: bundle) where BundleLock.holder(d) != nil {
+                throw MacVMError("\(d.name) is running on \(bundle.name)'s disks: stop it first")
             }
             var before: UInt64 = 0, after: UInt64 = 0
             let count = settings.diskSizes.count

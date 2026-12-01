@@ -72,6 +72,13 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
             throw MacVMError("\(bundle.name) has no installed guest — run install first")
         }
         let lock = try BundleLock.acquire(bundle, purpose: "run")
+        if let d = try bundle.loadSettings().disposable {
+            // Every run starts from the snapshot: disks (the cache starts
+            // empty) and NVRAM.  Nothing was saved to resume from.
+            guard restoringSnapshot == nil else { throw MacVMError("\(bundle.name) is a disposable clone: it has no snapshots") }
+            try? FileManager.default.removeItem(at: bundle.suspendedURL)
+            try VMOps.resetDisposableNVRAM(bundle, d)
+        }
         // Starting from a live snapshot replaces the disk: a suspended state
         // saved on top of the old disk no longer applies.
         if restoringSnapshot != nil, bundle.isSuspended {
@@ -103,6 +110,7 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
                                            storage: try disks.storageDevices())
         var problem: String?
         do { try config.validateSaveRestoreSupport() } catch { problem = "\(error)" }
+        if settings.disposable != nil { problem = "a disposable clone keeps no state" }
 
         self.bundle = bundle
         self.settings = settings
@@ -154,7 +162,23 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
         let options = VZMacOSVirtualMachineStartOptions()
         options.startUpFromMacOSRecovery = recovery
         vm.start(options: options) { error in
-            DispatchQueue.main.async { completion(error) }
+            DispatchQueue.main.async {
+                if error == nil { self.nameDisposableGuest() }
+                completion(error)
+            }
+        }
+    }
+
+    /// A disposable clone's guest comes back with its snapshot's computer
+    /// name at every boot: set its own once the agent answers.
+    private func nameDisposableGuest(attempt: Int = 0) {
+        guard settings.disposable != nil, let host = settings.pendingHostname, !stopped, attempt < 120 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, !self.stopped, self.vm.state == .running else { return }
+            self.applyHostname(host) { [weak self] error in
+                if error == nil { self?.note("guest computer name set to \(host)") }
+                else { self?.nameDisposableGuest(attempt: attempt + 1) }
+            }
         }
     }
 
@@ -199,6 +223,9 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
     /// Saves the guest's memory and device state to the VM folder and stops
     /// it; the next start resumes exactly where it was.
     func suspend(completion: @escaping (Result<String, Error>) -> Void) {
+        if settings.disposable != nil {
+            return completion(.failure(MacVMError("\(bundle.name) is a disposable clone: its changes are dropped when it stops, so it cannot be suspended")))
+        }
         if let liveSnapshotProblem {
             return completion(.failure(MacVMError("cannot suspend with this configuration: \(liveSnapshotProblem)")))
         }
@@ -379,6 +406,9 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
     // MARK: Live snapshot
 
     func saveLiveSnapshot(_ name: String, force: Bool, completion: @escaping (Result<String, Error>) -> Void) {
+        if settings.disposable != nil {
+            return completion(.failure(MacVMError("\(bundle.name) is a disposable clone: it keeps no state, so it has no snapshots")))
+        }
         if let liveSnapshotProblem {
             return completion(.failure(MacVMError("live snapshots unavailable: \(liveSnapshotProblem)")))
         }

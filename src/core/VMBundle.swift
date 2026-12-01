@@ -44,6 +44,9 @@ struct VMSettings: Codable {
     var pendingHostname: String?
     /// Set for a linked clone: it has no disk files of its own.
     var linked: LinkedClone?
+    /// Set for a disposable clone: it runs on a snapshot and keeps no
+    /// changes (see DisposableClone).
+    var disposable: DisposableClone?
 
     /// Virtual sizes of disk0, disk1, …
     var diskSizes: [UInt64] { [diskBytes] + (extraDiskBytes ?? []) }
@@ -175,12 +178,15 @@ struct VMBundle {
 
     /// The folder whose disk<N>.qcow2 hold this VM's disks.
     func storage(_ settings: VMSettings) -> VMBundle {
-        settings.linked.map { sibling($0.storage) } ?? self
+        (settings.linked?.storage ?? settings.disposable?.storage).map { sibling($0) } ?? self
     }
 
     /// This VM's disks, through the process-wide DiskRegistry (a linked
     /// clone and its base share their image files).
     func openDisks(_ settings: VMSettings) throws -> [QCOW2Disk] {
+        if let d = settings.disposable {
+            throw MacVMError("\(name) is a disposable clone of \(d.parent) › \(d.snapshot): it has no disks of its own and keeps no changes")
+        }
         let store = storage(settings)
         return try settings.diskSizes.indices.map { i in
             let url = store.diskURL(i)
@@ -249,7 +255,7 @@ struct VMBundle {
 
     /// Host bytes used by the disk files (qcow2 grows as the guest writes).
     var diskAllocatedBytes: UInt64? {
-        guard let settings = try? loadSettings(), settings.linked == nil else { return nil }
+        guard let settings = try? loadSettings(), settings.linked == nil, settings.disposable == nil else { return nil }
         var total: UInt64 = 0
         for i in settings.diskSizes.indices {
             let values = try? diskURL(i).resourceValues(forKeys: [.totalFileAllocatedSizeKey])
@@ -257,6 +263,11 @@ struct VMBundle {
         }
         return total
     }
+
+    /// Host bytes used by everything in the VM folder (for a standalone VM
+    /// that includes the disk files, with their snapshots and the data of
+    /// linked clones stored in them).
+    var folderAllocatedBytes: UInt64 { allocatedBytes(under: url) }
 
     // MARK: Migration from the earlier multi-file layout
 
@@ -339,6 +350,18 @@ struct VMBundle {
         }
         log("migrated \(name) to vm.yaml")
     }
+}
+
+/// Host bytes allocated to the files under `url` (0 if it does not exist).
+func allocatedBytes(under url: URL) -> UInt64 {
+    let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .isRegularFileKey]
+    guard let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys) else { return 0 }
+    var total: UInt64 = 0
+    for case let f as URL in e {
+        guard let v = try? f.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
+        total += UInt64(v.totalFileAllocatedSize ?? 0)
+    }
+    return total
 }
 
 func formatBytes(_ bytes: UInt64) -> String {

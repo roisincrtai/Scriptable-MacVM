@@ -129,7 +129,8 @@ final class VMController: NSObject, ObservableObject, Identifiable {
             }
         }
         // A clone names its guest at the first boot, once the agent answers.
-        if !hostnameInFlight, let host = settings?.pendingHostname, let session, session.vm.state == .running {
+        // (A disposable clone's session does that itself at every boot.)
+        if !hostnameInFlight, settings?.disposable == nil, let host = settings?.pendingHostname, let session, session.vm.state == .running {
             hostnameInFlight = true
             session.applyHostname(host) { [weak self] error in
                 guard let self else { return }

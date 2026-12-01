@@ -175,7 +175,15 @@ private func consoleLogHandle(_ bundle: VMBundle) -> FileHandle? {
 func networkAttachment(bundle: VMBundle, settings: VMSettings) throws -> VZNetworkDeviceAttachment {
     let config = PrivateNetworkConfig.load()
     guard config.mode == "bridged" else {
-        return try PrivateNetwork.shared.attachment(bundle: bundle, settings: settings)
+        do {
+            return try PrivateNetwork.shared.attachment(bundle: bundle, settings: settings)
+        } catch where PrivateNetwork.frameworkNATFallback {
+            // One process owns the private network (vmnet refuses a second
+            // network on the same subnet, also for a while after a crash).
+            log("\(error): the app or another `macvm run` has it; this run uses the framework's NAT "
+                + "instead (its own DHCP, not the fixed address, no port forwards)")
+            return VZNATNetworkDeviceAttachment()
+        }
     }
     let interfaces = VZBridgedNetworkInterface.networkInterfaces
     if interfaces.isEmpty {

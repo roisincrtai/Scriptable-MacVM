@@ -138,7 +138,7 @@ struct VMDetailView: View {
     private var header: some View {
         Section {
             HStack(alignment: .center, spacing: 12) {
-                Image(systemName: "desktopcomputer")
+                Image(systemName: controller.settings?.disposable != nil ? "flame" : "desktopcomputer")
                     .font(.system(size: 34))
                     .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 2) {
@@ -148,6 +148,15 @@ struct VMDetailView: View {
                         Button("Linked VM on \(link.parent) › \(link.snapshot)") {
                             if let parent = library.controller(named: link.parent) {
                                 library.selection = LibraryModel.snapshotTag(parent, link.snapshot)
+                            }
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                    if let d = controller.settings?.disposable {
+                        Button("Disposable clone of \(d.parent) › \(d.snapshot): changes are dropped when it stops") {
+                            if let parent = library.controller(named: d.parent) {
+                                library.selection = LibraryModel.snapshotTag(parent, d.snapshot)
                             }
                         }
                         .buttonStyle(.link)
@@ -173,7 +182,7 @@ struct VMDetailView: View {
             }
             Button("Suspend") { controller.suspend() }
                 .help("Save the guest's state to disk and stop; the next start resumes it")
-                .disabled(controller.liveSnapshotProblem != nil)
+                .disabled(controller.liveSnapshotProblem != nil || controller.settings?.disposable != nil)
             Button("Shut Down") { controller.stop() }
             Button("Power Off", role: .destructive) { controller.stop(force: true) }
                 .help("Immediate power-off, like pulling the plug")
@@ -277,13 +286,16 @@ struct VMDetailView: View {
             }
             if let link = controller.settings?.linked {
                 LabeledContent("Stored in", value: "\(link.storage)'s disk files (linked: no copy)")
+            } else if let d = controller.settings?.disposable {
+                LabeledContent("Reads", value: "\(d.parent) › \(d.snapshot) (read-only)")
+                LabeledContent("Writes", value: "RAM cache, then a temporary file; dropped when it stops")
             } else {
                 LabeledContent("Host space used", value: formatBytes(controller.bundle.diskAllocatedBytes ?? 0))
             }
             HStack {
                 Stepper("New disk: \(newDiskGB) GB", value: $newDiskGB, in: 1...2000, step: newDiskGB < 10 ? 1 : 10)
                 Button("Add Disk") { _ = try? controller.addDisk(gigabytes: newDiskGB) }
-                    .disabled(!controller.canEditHardware || controller.settings?.linked != nil)
+                    .disabled(!controller.canEditHardware || controller.settings?.linked != nil || controller.settings?.disposable != nil)
             }
             HStack {
                 if let p = controller.compactProgress {
@@ -293,7 +305,7 @@ struct VMDetailView: View {
                     Spacer()
                     Button("Compact Disks…") { confirmCompact = true }
                         .disabled(controller.isRunningHere || controller.isInstalling || controller.isBusyElsewhere
-                                  || controller.settings?.linked != nil)
+                                  || controller.settings?.linked != nil || controller.settings?.disposable != nil)
                         .help(controller.isRunningHere ? "Stop the VM to compact its disks" : "Give back space taken by zeroed and freed blocks")
                 }
             }
@@ -491,7 +503,9 @@ struct VMDetailView: View {
             HStack {
                 Spacer()
                 Button("Take Snapshot…") { showSnapshotSheet = true }
-                    .disabled(controller.isInstalling || controller.isBusyElsewhere || controller.snapshotInProgress)
+                    .disabled(controller.isInstalling || controller.isBusyElsewhere || controller.snapshotInProgress
+                              || controller.settings?.disposable != nil)
+                    .help(controller.settings?.disposable != nil ? "A disposable clone keeps no state to snapshot" : "")
             }
         } header: {
             Text("Snapshots")

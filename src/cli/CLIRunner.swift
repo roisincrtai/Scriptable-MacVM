@@ -37,6 +37,7 @@ final class CLIRunner: NSObject {
     }
 
     private func boot() {
+        PrivateNetwork.frameworkNATFallback = true
         let session: VMSession
         do {
             session = try VMSession(bundle: bundle, extraShares: options.extraShares,
@@ -74,7 +75,8 @@ final class CLIRunner: NSObject {
         }
 
         if !options.headless { makeWindow(session) }
-        PortForwarder.shared.start()
+        // Forwards go to the private network: only its owner applies them.
+        if PrivateNetwork.shared.isActive { PortForwarder.shared.start() }
 
         let started: (Error?) -> Void = { error in
             if let error {

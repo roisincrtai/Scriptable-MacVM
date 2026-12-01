@@ -176,6 +176,9 @@ struct PrivateNetworkConfig: Codable, Equatable {
 /// back at the same address.
 final class PrivateNetwork {
     static let shared = PrivateNetwork()
+    /// When the private network cannot be created, run on the framework's
+    /// own NAT instead of failing (`macvm run`).
+    static var frameworkNATFallback = false
 
     struct Lease: Identifiable {
         var id: String { mac }

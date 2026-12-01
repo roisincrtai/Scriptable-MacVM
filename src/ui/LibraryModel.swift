@@ -18,6 +18,7 @@ final class LibraryModel: ObservableObject {
 
     private init() {
         PrivateNetwork.ensureAllAddresses()
+        LazyCache.removeStale()
         refresh()
         selection = controllers.first?.id
         let server = AppServer(library: self)
@@ -85,8 +86,13 @@ final class LibraryModel: ObservableObject {
     }
 
     /// Linked clone of `controller`'s VM at `snapshot`, selected afterwards.
-    func clone(_ controller: VMController, snapshot: String, name: String, hostname: String? = nil) throws {
-        try VMOps.clone(controller.bundle, snapshot: snapshot, name: name, hostname: hostname)
+    func clone(_ controller: VMController, snapshot: String, name: String, hostname: String? = nil,
+               disposable: Bool = false) throws {
+        if disposable {
+            try VMOps.cloneDisposable(controller.bundle, snapshot: snapshot, name: name, hostname: hostname)
+        } else {
+            try VMOps.clone(controller.bundle, snapshot: snapshot, name: name, hostname: hostname)
+        }
         refresh()
         if let c = self.controller(named: name) { selection = c.id }
     }

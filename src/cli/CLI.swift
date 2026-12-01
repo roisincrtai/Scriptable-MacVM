@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import MacVMBlockCache
 import MacVMWire
 import Virtualization
 
@@ -30,16 +31,26 @@ enum CLI {
                                              boot NAME in the app; its window shows the guest.
                                              Starts in debug mode: you see everything, but the
                                              guest and the app's controls are view-only
-      clone NAME NEW --snapshot SNAP [--hostname H]
+      clone NAME NEW --snapshot SNAP [--hostname H] [--disposable]
                                              linked clone NEW running on NAME's snapshot SNAP (NAME
                                              may be running): no disk files of its own, it shares
                                              NAME's.  NEW gets its own machine identifier and MAC
                                              address and uses NAT; its guest is renamed H (default
-                                             NEW) at first boot.  It boots afresh
+                                             NEW) at first boot.  It boots afresh.
+                                             --disposable: a disposable clone instead: it writes no
+                                             disk file; its changes live in a RAM/temp-file cache
+                                             and are dropped when it stops, so each run starts from
+                                             SNAP again (see `cache`)
       rename NAME NEW                        rename a stopped VM (its linked clones follow)
       delete NAME                            delete a stopped VM: a linked clone's data goes back to
                                              its base for good; a standalone VM goes to the Trash.
-                                             A VM with linked clones is refused
+                                             A VM with linked or disposable clones is refused
+      machines [--json]                      every VM and snapshot: type (base, snapshot, clone,
+                                             disposable clone), CPUs, disks, host space, state
+      cache [show] [--json] | cache set [--total SIZE] [--per-vm SIZE]
+                                             RAM for disposable clones' write caches: all of them
+                                             together (default 4G) and each one (default 1G); beyond
+                                             that, writes go to an unlinked temp file in lazy_cache/
       debug-mode NAME on|off                 lock / unlock human control of a running VM
       stop NAME [--force]                    shut down (--force: power off)
       pause NAME | resume NAME               freeze / continue a running guest in memory
@@ -82,7 +93,9 @@ enum CLI {
                                              host folders, mounted in the guest at
                                              "/Volumes/My Shared Files/N" (next boot)
       run NAME [--headless] [--recovery] [--resume SNAP] [--debug] [--share N=PATH[:ro]]…
-                                             boot NAME in this process instead of the app
+                                             boot NAME in this process instead of the app (if the
+                                             private network is taken by another process, on the
+                                             framework's NAT: no fixed address, no port forwards)
 
     Snapshots (macvm's own: qcow2 internal snapshots + NVRAM + machine state)
       snapshot NAME list [--json]
@@ -147,6 +160,8 @@ enum CLI {
             case "ioreg": try ioreg(&parser)
             case "debug-mode": try debugMode(&parser)
             case "clone": try clone(&parser)
+            case "cache": try cache(&parser)
+            case "machines": try machines(&parser)
             case "delete", "rm": try deleteVM(&parser)
             case "rename", "mv": try renameVM(&parser)
             case "network", "net": try network(&parser)
@@ -372,7 +387,15 @@ enum CLI {
         let newName = try p.required("NEW")
         guard let snap = try p.value("--snapshot") else { throw MacVMError("a linked clone runs on a snapshot: pass --snapshot SNAP") }
         let hostname = try p.value("--hostname")
+        let disposable = p.flag("--disposable")
         try p.finish()
+        if disposable {
+            // Writes no disk file, so it needs no image owner: done here even with the app running.
+            let s = try VMOps.cloneDisposable(Library.bundle(name), snapshot: snap, name: newName, hostname: hostname)
+            print("disposable clone \(newName) of \(name) at \"\(snap)\": MAC \(s.macAddress), new machine identifier; "
+                  + "its changes are dropped whenever it stops")
+            return print("start it with: macvm start \(newName)   (or macvm run \(newName))")
+        }
         // The app may be running the base VM: it owns the shared image files then.
         if AppClient.isAppRunning {
             print(try app(AppRequest(cmd: .clone, name: name, snapshot: snap, newName: newName, hostname: hostname)).message ?? "cloned")
@@ -491,12 +514,72 @@ enum CLI {
     private static func deleteVM(_ p: inout ArgParser) throws {
         let name = try p.required("NAME")
         try p.finish()
-        if AppClient.isAppRunning {
+        // A disposable clone touches no disk file: its folder is all there is.
+        let isDisposable = (try? Library.bundle(name).loadSettings())?.disposable != nil
+        if AppClient.isAppRunning && !isDisposable {
             print(try app(AppRequest(cmd: .delete, name: name)).message ?? "deleted")
         } else {
             try VMOps.deleteVM(Library.bundle(name))
             print("deleted \(name)")
         }
+    }
+
+    private static func machines(_ p: inout ArgParser) throws {
+        let json = p.flag("--json")
+        try p.finish()
+        let rows = MachineTable.rows(Library.all(), size: { allocatedBytes(under: $0) }, state: MachineTable.lockState)
+        if json { return printJSON(rows) }
+        for r in rows {
+            print([r.name, r.type, r.cpus.map(String.init) ?? "—", r.disks.map(String.init) ?? "—",
+                   r.storageBytes.map(formatBytes) ?? "—", r.state].joined(separator: "\t"))
+        }
+    }
+
+    private static func cache(_ p: inout ArgParser) throws {
+        let action = p.next() ?? "show"
+        var config = DisposableCacheConfig.load()
+        switch action {
+        case "show":
+            break
+        case "set":
+            if let t = try p.value("--total") { config.totalBytes = try parseSize(t) }
+            if let v = try p.value("--per-vm") { config.perVMBytes = try parseSize(v) }
+            try config.save()
+        default:
+            throw MacVMError("cache actions: show, set [--total SIZE] [--per-vm SIZE]")
+        }
+        let json = p.flag("--json")
+        try p.finish()
+        let shares = LazyCache.pool.shares()
+        if json {
+            struct Share: Codable { var owner: String; var pid: Int32; var bytes: Int }
+            struct Out: Codable { var totalBytes: UInt64; var perVMBytes: UInt64; var usedBytes: Int; var shares: [Share]; var directory: String }
+            return printJSON(Out(totalBytes: config.totalBytes, perVMBytes: config.perVMBytes,
+                                 usedBytes: shares.reduce(0) { $0 + $1.bytes },
+                                 shares: shares.map { Share(owner: $0.owner, pid: $0.pid, bytes: $0.bytes) },
+                                 directory: LazyCache.directory.path))
+        }
+        print("RAM for disposable clones: \(formatBytes(config.totalBytes)) in all, \(formatBytes(config.perVMBytes)) per VM")
+        print("in use: \(formatBytes(UInt64(shares.reduce(0) { $0 + $1.bytes })))"
+              + (shares.isEmpty ? "" : " (" + shares.map { "\($0.owner) \(formatBytes(UInt64($0.bytes)))" }.joined(separator: ", ") + ")"))
+        print("spill files: \(LazyCache.directory.path) (unlinked as soon as created)")
+    }
+
+    /// "4G", "512M", "1GiB", "1048576" → bytes.
+    static func parseSize(_ text: String) throws -> UInt64 {
+        var t = text.trimmingCharacters(in: .whitespaces).uppercased()
+        if t.hasSuffix("IB") { t.removeLast(2) } else if t.hasSuffix("B") { t.removeLast() }
+        var shift: UInt64 = 0
+        switch t.last {
+        case "K": shift = 10
+        case "M": shift = 20
+        case "G": shift = 30
+        case "T": shift = 40
+        default: break
+        }
+        if shift > 0 { t.removeLast() }
+        guard let n = Double(t), n >= 0 else { throw MacVMError("bad size \"\(text)\" (examples: 4G, 512M)") }
+        return UInt64(n * Double(UInt64(1) << shift))
     }
 
     private static func debugMode(_ p: inout ArgParser) throws {
@@ -606,8 +689,13 @@ enum CLI {
         print("name:      \(bundle.name)  (\(bundle.url.path))")
         print("hardware:  \(settings.cpuCount) CPUs, \(formatBytes(settings.memoryBytes)) RAM, display "
               + "\(settings.displayWidth)x\(settings.displayHeight)")
-        print("disks:     " + settings.diskSizes.enumerated().map { "disk\($0.offset).qcow2 \(formatBytes($0.element))" }
-              .joined(separator: ", ") + " (\(formatBytes(bundle.diskAllocatedBytes ?? 0)) used)")
+        if let d = settings.disposable {
+            print("disks:     " + settings.diskSizes.enumerated().map { "disk\($0.offset) \(formatBytes($0.element))" }
+                  .joined(separator: ", ") + " — disposable clone of \(d.parent) › \(d.snapshot): changes are dropped when it stops")
+        } else {
+            print("disks:     " + settings.diskSizes.enumerated().map { "disk\($0.offset).qcow2 \(formatBytes($0.element))" }
+                  .joined(separator: ", ") + " (\(formatBytes(bundle.diskAllocatedBytes ?? 0)) used)")
+        }
         if let r = running {
             print("state:     \(r.state) for \(r.uptimeSeconds)s (pid \(r.pid))")
             print("ip:        \(r.ip ?? "not leased yet")")

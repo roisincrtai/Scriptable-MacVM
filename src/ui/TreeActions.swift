@@ -7,6 +7,7 @@ enum TreeAction: Identifiable {
     case renameSnapshot(VMController, String)
     case deleteSnapshot(VMController, String)
     case cloneSnapshot(VMController, String)
+    case disposableClone(VMController, String)
 
     var id: String {
         switch self {
@@ -15,6 +16,7 @@ enum TreeAction: Identifiable {
         case .renameSnapshot(let c, let s): return "rename-snap|\(c.id)|\(s)"
         case .deleteSnapshot(let c, let s): return "delete-snap|\(c.id)|\(s)"
         case .cloneSnapshot(let c, let s): return "clone|\(c.id)|\(s)"
+        case .disposableClone(let c, let s): return "disposable|\(c.id)|\(s)"
         }
     }
 }
@@ -24,22 +26,22 @@ extension LibraryModel {
     /// parent is gone.
     var rootControllers: [VMController] {
         controllers.filter { c in
-            guard let link = c.settings?.linked else { return true }
-            return controller(named: link.parent) == nil
+            guard let origin = c.settings?.origin else { return true }
+            return controller(named: origin.parent) == nil
         }
     }
 
-    /// Linked VMs made from `controller`'s snapshot `snapshot`.
+    /// Linked and disposable VMs made from `controller`'s snapshot `snapshot`.
     func clones(of controller: VMController, snapshot: String) -> [VMController] {
-        controllers.filter { $0.settings?.linked?.parent == controller.name && $0.settings?.linked?.snapshot == snapshot }
+        controllers.filter { $0.settings?.origin?.parent == controller.name && $0.settings?.origin?.snapshot == snapshot }
     }
 
     /// Linked VMs of `controller` whose snapshot has been deleted.
     func orphanClones(of controller: VMController) -> [VMController] {
         let names = Set(controller.snapshots.map(\.name))
         return controllers.filter {
-            guard let link = $0.settings?.linked, link.parent == controller.name else { return false }
-            return !names.contains(link.snapshot)
+            guard let origin = $0.settings?.origin, origin.parent == controller.name else { return false }
+            return !names.contains(origin.snapshot)
         }
     }
 
@@ -87,6 +89,9 @@ private struct TreeActionsModifier: ViewModifier {
                 case .cloneSnapshot(let c, let snap):
                     CreateLinkedVMSheet(controller: c, snapshot: snap)
                         .environmentObject(library)
+                case .disposableClone(let c, let snap):
+                    CreateLinkedVMSheet(controller: c, snapshot: snap, kind: .disposable)
+                        .environmentObject(library)
                 default:
                     EmptyView()
                 }
@@ -94,7 +99,8 @@ private struct TreeActionsModifier: ViewModifier {
             .confirmationDialog(deleteTitle, isPresented: deleteBinding, presenting: library.action) { action in
                 switch action {
                 case .deleteVM(let c):
-                    Button(c.settings?.linked == nil ? "Delete VM" : "Delete Linked VM", role: .destructive) {
+                    Button(c.settings?.disposable != nil ? "Delete Disposable Clone"
+                           : c.settings?.linked == nil ? "Delete VM" : "Delete Linked VM", role: .destructive) {
                         library.perform({ try library.delete(c) }, on: c)
                     }
                 case .deleteSnapshot(let c, let snap):
@@ -110,12 +116,17 @@ private struct TreeActionsModifier: ViewModifier {
             } message: { action in
                 switch action {
                 case .deleteVM(let c):
-                    Text(c.settings?.linked == nil
+                    Text(c.settings?.disposable != nil
+                         ? "It is removed from the library. It keeps no data; the snapshot it ran on is unchanged."
+                         : c.settings?.linked == nil
                          ? "Its folder, with its disks and snapshots, goes to the Trash."
                          : "Its changes and snapshots are deleted for good; the VM it was made from is unchanged. This cannot be undone.")
                 case .deleteSnapshot(let c, let snap):
                     let clones = library.clones(of: c, snapshot: snap)
-                    Text(clones.isEmpty
+                    let disposable = clones.filter { $0.settings?.disposable != nil }
+                    Text(!disposable.isEmpty
+                         ? "Disposable clones run on it (\(disposable.map(\.name).joined(separator: ", "))): delete them first."
+                         : clones.isEmpty
                          ? "This cannot be undone."
                          : "Linked VMs made from it (\(clones.map(\.name).joined(separator: ", "))) keep working: their data stays. This cannot be undone.")
                 default:
@@ -127,7 +138,7 @@ private struct TreeActionsModifier: ViewModifier {
     private var sheetBinding: Binding<TreeAction?> {
         Binding(get: {
             switch library.action {
-            case .renameVM, .renameSnapshot, .cloneSnapshot: return library.action
+            case .renameVM, .renameSnapshot, .cloneSnapshot, .disposableClone: return library.action
             default: return nil
             }
         }, set: { if $0 == nil { library.action = nil } })
@@ -179,12 +190,17 @@ struct NameSheet: View {
     }
 }
 
-/// Makes a linked VM that runs on a snapshot: a folder with vm.yaml and
-/// NVRAM, no disk copy.
+/// Makes a VM that runs on a snapshot: a folder with vm.yaml and NVRAM,
+/// no disk copy.  A linked clone keeps its changes in the base's disk
+/// files; a disposable clone writes no disk file and drops its changes
+/// when it stops.
 struct CreateLinkedVMSheet: View {
+    enum Kind: Hashable { case linked, disposable }
+
     @EnvironmentObject private var library: LibraryModel
     @ObservedObject var controller: VMController
     let snapshot: String
+    @State var kind: Kind = .linked
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var hostname = ""
@@ -193,6 +209,18 @@ struct CreateLinkedVMSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Create VM from \"\(snapshot)\"").font(.headline)
+            Picker("Kind", selection: $kind) {
+                Text("Linked clone").tag(Kind.linked)
+                Text("Disposable clone").tag(Kind.disposable)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Text(kind == .linked
+                 ? "Keeps its changes, stored in \(controller.name)'s disk files."
+                 : "Starts from this snapshot at every run; its changes stay in RAM and a temporary file and are dropped when it stops.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             TextField("Name", text: $name).textFieldStyle(.roundedBorder)
             TextField("Guest computer name", text: $hostname, prompt: Text(name.isEmpty ? "same as the name" : name))
                 .textFieldStyle(.roundedBorder)
@@ -203,7 +231,8 @@ struct CreateLinkedVMSheet: View {
                 Button("Create VM") {
                     do {
                         try library.clone(controller, snapshot: snapshot, name: name,
-                                          hostname: hostname.isEmpty ? nil : hostname)
+                                          hostname: hostname.isEmpty ? nil : hostname,
+                                          disposable: kind == .disposable)
                         dismiss()
                     } catch let e { error = "\(e)" }
                 }

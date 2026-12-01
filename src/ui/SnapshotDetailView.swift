@@ -28,6 +28,9 @@ struct SnapshotDetailView: View {
                         Button("Create VM…") { library.action = .cloneSnapshot(controller, meta.name) }
                             .disabled(!controller.installed)
                             .help("A new VM that runs on this snapshot, without copying its disks")
+                        Button("Create Disposable Clone…") { library.action = .disposableClone(controller, meta.name) }
+                            .disabled(!controller.installed)
+                            .help("A VM that starts from this snapshot at every run and drops its changes when it stops")
                     }
                     .padding(.vertical, 4)
                 }
@@ -51,7 +54,7 @@ struct SnapshotDetailView: View {
                     }
                     ForEach(clones) { clone in
                         HStack {
-                            Image(systemName: "link").foregroundStyle(.secondary)
+                            Image(systemName: clone.settings?.disposable != nil ? "flame" : "link").foregroundStyle(.secondary)
                             Text(clone.name)
                             Text(clone.statusLine).font(.caption).foregroundStyle(.secondary)
                             Spacer()

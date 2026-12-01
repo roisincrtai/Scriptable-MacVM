@@ -34,6 +34,11 @@ Everything below is a `macvm` command. Get the authoritative syntax with
   clone** runs on one of those snapshots: its folder has only `vm.yaml` and
   `nvram.bin`; its disk lives inside the base's qcow2 file and shares every
   cluster it has not changed. Creating one takes about two seconds.
+- **Disposable clone** (`$M clone base tmp --snapshot clean --disposable`):
+  like a linked clone, but it writes no disk file: its writes stay in a
+  RAM/temp-file cache and are dropped when it stops, so every run starts from
+  the snapshot. Good for throwaway test runs; nothing to clean up but the VM
+  entry (`$M delete tmp`). It cannot be snapshotted or suspended.
 - **A clone is a separate machine:** new machine identifier (serial number,
   platform UUID), new MAC, its own private IP, its own computer name.
 - **A clone boots afresh** (the base's live memory state belongs to the base's
