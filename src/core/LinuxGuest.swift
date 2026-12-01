@@ -23,7 +23,11 @@ extension VMSettings {
 
 extension VMBundle {
     /// cloud-init NoCloud seed (ISO 9660, label "cidata").
-    var seedURL: URL { url.appendingPathComponent("cidata.iso") }
+    /// A disposable clone uses its parent's, read-only.
+    var seedURL: URL {
+        if isDisposableClone, let parent = (try? loadSettings())?.disposable?.parent { return sibling(parent).seedURL }
+        return url.appendingPathComponent("cidata.iso")
+    }
 
     func loadGenericMachineIdentifier(_ settings: VMSettings) throws -> VZGenericMachineIdentifier {
         guard let data = settings.machineIdentifier, let id = VZGenericMachineIdentifier(dataRepresentation: data) else {
@@ -52,7 +56,7 @@ enum LinuxGuest {
     static func importImage(_ image: URL, into bundle: VMBundle, options: Options,
                             progress: ((Double) -> Void)? = nil) throws {
         let fm = FileManager.default
-        guard !fm.fileExists(atPath: bundle.url.path) else { throw MacVMError("\(bundle.name) already exists") }
+        guard !fm.fileExists(atPath: bundle.url.path), !bundle.isDisposableClone else { throw MacVMError("\(bundle.name) already exists") }
         let source = try SourceImage(url: image)
         let size = max(source.virtualSize, options.diskGB << 30)
         try bundle.createDirectory()

@@ -38,9 +38,10 @@ enum CLI {
                                              address and uses NAT; its guest is renamed H (default
                                              NEW) at first boot.  It boots afresh.
                                              --disposable: a disposable clone instead: it writes no
-                                             disk file; its changes live in a RAM/temp-file cache
-                                             and are dropped when it stops, so each run starts from
-                                             SNAP again (see `cache`)
+                                             disk file and nothing outside lazy_cache/ (its
+                                             definition is lazy_cache/clones/NEW.yaml); its changes
+                                             live in a RAM/temp-file cache and are dropped when it
+                                             stops, so each run starts from SNAP again (see `cache`)
       rename NAME NEW                        rename a stopped VM (its linked clones follow)
       delete NAME                            delete a stopped VM: a linked clone's data goes back to
                                              its base for good; a standalone VM goes to the Trash.
@@ -514,7 +515,7 @@ enum CLI {
     private static func deleteVM(_ p: inout ArgParser) throws {
         let name = try p.required("NAME")
         try p.finish()
-        // A disposable clone touches no disk file: its folder is all there is.
+        // A disposable clone touches no disk file: its definition is all there is.
         let isDisposable = (try? Library.bundle(name).loadSettings())?.disposable != nil
         if AppClient.isAppRunning && !isDisposable {
             print(try app(AppRequest(cmd: .delete, name: name)).message ?? "deleted")
@@ -527,7 +528,8 @@ enum CLI {
     private static func machines(_ p: inout ArgParser) throws {
         let json = p.flag("--json")
         try p.finish()
-        let rows = MachineTable.rows(Library.all(), size: { allocatedBytes(under: $0) }, state: MachineTable.lockState)
+        let rows = MachineTable.rows(Library.all(), size: { $0.reduce(0) { $0 + allocatedBytes(under: $1) } },
+                                     state: MachineTable.lockState)
         if json { return printJSON(rows) }
         for r in rows {
             print([r.name, r.type, r.cpus.map(String.init) ?? "—", r.disks.map(String.init) ?? "—",
@@ -686,7 +688,7 @@ enum CLI {
             return printJSON(Out(name: bundle.name, installed: bundle.isInstalled, owner: owner,
                                  running: running, settings: settings, snapshots: snapshots))
         }
-        print("name:      \(bundle.name)  (\(bundle.url.path))")
+        print("name:      \(bundle.name)  (\((bundle.definitionURL ?? bundle.url).path))")
         print("hardware:  \(settings.cpuCount) CPUs, \(formatBytes(settings.memoryBytes)) RAM, display "
               + "\(settings.displayWidth)x\(settings.displayHeight)")
         if let d = settings.disposable {

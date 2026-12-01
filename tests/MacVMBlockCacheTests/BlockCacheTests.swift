@@ -393,6 +393,7 @@ final class BlockCacheTests: XCTestCase {
         b.release(); c.release(); d.release()
         XCTAssertEqual(pool.used(), 0)
         XCTAssertTrue(pool.shares().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pool.ledger.path), "an empty pool leaves no file")
     }
 
     func testRAMPoolReleasesOnDeinitAndIgnoresDeadProcesses() throws {

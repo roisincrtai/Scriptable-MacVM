@@ -7,7 +7,7 @@ struct MachinesOverview: View {
     @EnvironmentObject private var library: LibraryModel
     @State private var selection = Set<String>()
     @State private var sortOrder = [KeyPathComparator(\MachineTable.Row.order)]
-    /// Host bytes per folder path, measured off the main thread.
+    /// Host bytes per group of files (a VM's, a snapshot's), measured off the main thread.
     @State private var sizes: [String: UInt64] = [:]
     private let timer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
@@ -65,9 +65,11 @@ struct MachinesOverview: View {
 
     private func makeRows() -> [MachineTable.Row] {
         let byPath = Dictionary(library.controllers.map { ($0.bundle.url.path, $0) }, uniquingKeysWith: { a, _ in a })
-        return MachineTable.rows(library.controllers.map(\.bundle), size: { url in
+        return MachineTable.rows(library.controllers.map(\.bundle), size: { urls in
             // A running disposable clone's spill file counts too (it has no name to measure).
-            sizes[url.path].map { $0 + (byPath[url.path]?.session?.disks?.disposable?.spillBytes ?? 0) }
+            sizes[MachinesOverview.key(urls)].map { total in
+                total + (urls.lazy.compactMap { byPath[$0.path]?.session?.disks?.disposable?.spillBytes }.first ?? 0)
+            }
         }, state: { b in byPath[b.url.path].map(state) ?? MachineTable.lockState(b) },
            load: { b in byPath[b.url.path]?.settings })
     }
@@ -82,18 +84,20 @@ struct MachinesOverview: View {
 
     /// Folder sizes (and snapshot side files) on a background queue.
     private func measure() {
-        let urls: [URL] = library.controllers.flatMap { c -> [URL] in
+        let groups: [[URL]] = library.controllers.flatMap { c -> [[URL]] in
             let store = SnapshotStore(bundle: c.bundle)
-            return [c.bundle.url] + c.snapshots.map { store.directory($0.name) }
+            return [c.bundle.footprintURLs] + c.snapshots.map { [store.directory($0.name)] }
         }
         DispatchQueue.global(qos: .utility).async {
             var result: [String: UInt64] = [:]
-            for url in urls where FileManager.default.fileExists(atPath: url.path) {
-                result[url.path] = allocatedBytes(under: url)
+            for urls in groups {
+                result[MachinesOverview.key(urls)] = urls.reduce(0) { $0 + allocatedBytes(under: $1) }
             }
             DispatchQueue.main.async { sizes = result }
         }
     }
+
+    static func key(_ urls: [URL]) -> String { urls.map(\.path).joined(separator: "\u{1F}") }
 }
 
 extension MachineTable.Row {

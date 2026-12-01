@@ -598,12 +598,13 @@ final class VMController: NSObject, ObservableObject, Identifiable {
     }
 
     func revealInFinder() {
-        NSWorkspace.shared.activateFileViewerSelecting([bundle.url])
+        NSWorkspace.shared.activateFileViewerSelecting([bundle.definitionURL ?? bundle.url])
     }
 
     func moveToTrash() -> Bool {
         guard session == nil, installTask == nil, externalOwner == nil else { return false }
         do {
+            if bundle.isDisposableClone { try VMOps.deleteVM(bundle); return true }
             try FileManager.default.trashItem(at: bundle.url, resultingItemURL: nil)
             return true
         } catch {

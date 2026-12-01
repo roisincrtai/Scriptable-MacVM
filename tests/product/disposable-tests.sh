@@ -7,7 +7,9 @@
 # `macvm run` (in this process, not the app), change the library's cache
 # limits (cache.yaml) and its lazy_cache folder, and checksum every file of
 # $BASE before and after.  $BASE must not be used by anything else meanwhile.
-# Clones are named dt-*; they are deleted at the end.
+# Clones are named dt-*; they are deleted at the end.  A disposable clone keeps
+# nothing in the library but lazy_cache/: its definition (clones/NAME.yaml),
+# a runtime folder (NAME/) while it runs, and unlinked spill files.
 #
 # Usage: MACVM=/path/to/macvm MACVM_HOME=/path/to/test-library BASE=base SNAP=clean \
 #            disposable-tests.sh [--only REGEX] [--big-mb N]
@@ -30,10 +32,11 @@ LOGS=$(mktemp -d)
 CACHE="$LIB/lazy_cache"
 PASS=0; FAIL=0; FAILED=()
 M() { "$MACVM" "$@"; }
-yaml() { grep -E "^[[:space:]]*$2:" "$LIB/$1/vm.yaml" | head -1 | sed -E "s/^[[:space:]]*$2: *//"; }
-ip_of() { grep -A6 "^network:" "$LIB/$1/vm.yaml" | grep -E "^[[:space:]]+ip:" | awk '{print $2}'; }
+vmfile() { if [ -f "$LIB/$1/vm.yaml" ]; then echo "$LIB/$1/vm.yaml"; else echo "$CACHE/clones/$1.yaml"; fi; }
+yaml() { grep -E "^[[:space:]]*$2:" "$(vmfile "$1")" | head -1 | sed -E "s/^[[:space:]]*$2: *//"; }
+ip_of() { grep -A6 "^network:" "$(vmfile "$1")" | grep -E "^[[:space:]]+ip:" | awk '{print $2}'; }
 g() { timeout "${3:-120}" "$MACVM" sh "$1" --timeout "${3:-120}" "$2" 2>/dev/null; }   # guest shell, as root
-pid_of() { local l="$LIB/$1/.lock"; [ -f "$l" ] || return 1; local p; p=$(awk '{print $1}' "$l"); kill -0 "$p" 2>/dev/null && echo "$p"; }
+pid_of() { local l="$LIB/$1/.lock"; [ -f "$l" ] || l="$CACHE/$1/.lock"; [ -f "$l" ] || return 1; local p; p=$(awk '{print $1}' "$l"); kill -0 "$p" 2>/dev/null && echo "$p"; }
 running() { [ -n "$(pid_of "$1")" ] && M status "$1" 2>/dev/null | grep -q "^state: *running"; }
 wait_agent() { local i; for i in $(seq "${2:-180}"); do g "$1" true 10 >/dev/null && return 0; sleep 1; done; return 1; }
 boot() {   # boot NAME: `macvm run` headless in the background; waits for the agent
@@ -48,7 +51,12 @@ halt() {   # halt NAME: guest shutdown, then power off if needed; waits for the 
 }
 used() { M cache --json | jq .usedBytes; }
 share_of() { M cache --json | jq "[.shares[] | select(.owner == \"$1\") | .bytes] | add // -1"; }
-cache_names() { ls -A "$CACHE" 2>/dev/null | grep -v '^\.ram-shares$' | tr '\n' ' '; }
+cache_names() { ls -A "$CACHE" 2>/dev/null | grep -v '^clones$' | tr '\n' ' '; }      # anything but definitions
+spill_names() { ls -A "$CACHE" 2>/dev/null | grep '^cache-' | tr '\n' ' '; }
+defs() { ls -A "$CACHE/clones" 2>/dev/null | tr '\n' ' '; }
+root_entries() { ls -A "$LIB" | grep -vE '^(lazy_cache|cache\.yaml|\.DS_Store)$' | tr '\n' ' '; }
+ROOT0=""
+root_same() { [ "$(root_entries)" = "$ROOT0" ] || { echo "library root changed: [$ROOT0] → [$(root_entries)]"; return 1; }; }
 unlinked_spill() { lsof -a -p "$1" +L1 2>/dev/null | grep -c "lazy_cache/cache-"; }
 base_sum() { (cd "$LIB/$BASE" && find . -type f ! -name .DS_Store ! -name '.lock' ! -name '.disk*.qcow2.lock' -print0 | sort -z | xargs -0 shasum -a 256) | shasum -a 256 | cut -c1-16; }
 BASE_SUM=""
@@ -57,10 +65,10 @@ mib() { echo $(( $1 << 20 )); }
 cleanup() {
     local v
     for v in dt-a dt-b dt-c dt-d dt-ro; do halt "$v"; done
-    for v in dt-a dt-b dt-c dt-d dt-ro dt-x; do [ -d "$LIB/$v" ] && M delete "$v" >/dev/null 2>&1; done
+    full_volume_off
+    for v in dt-a dt-b dt-c dt-d dt-ro dt-x; do [ -e "$CACHE/clones/$v.yaml" ] && M delete "$v" >/dev/null 2>&1; done
     [ -n "${SAVED_CACHE_YAML:-}" ] && printf '%s\n' "$SAVED_CACHE_YAML" > "$LIB/cache.yaml"
     [ -z "${SAVED_CACHE_YAML:-}" ] && rm -f "$LIB/cache.yaml"
-    full_volume_off
     true
 }
 check() {   # check NAME FUNCTION
@@ -79,7 +87,7 @@ refuse() { if "$@" >/dev/null 2>&1; then echo "expected refusal: $*"; return 1; 
 t_refusals_create() {
     refuse M clone "$BASE" dt-x --disposable || return 1                          # no snapshot
     refuse M clone "$BASE" dt-x --snapshot no-such-snap --disposable || return 1  # not a snapshot
-    [ ! -e "$LIB/dt-x" ] || { echo "a refused clone left a folder"; return 1; }
+    [ ! -e "$LIB/dt-x" ] && [ ! -e "$CACHE/clones/dt-x.yaml" ] || { echo "a refused clone left something"; return 1; }
     echo "no --snapshot, unknown snapshot: refused, nothing left behind"
 }
 
@@ -89,9 +97,10 @@ t_create() {
     refuse M clone "$BASE" dt-a --snapshot "$SNAP" --disposable || return 1       # exists
     refuse M clone dt-a dt-x --snapshot "$SNAP" --disposable || return 1          # a disposable clone has no snapshots
     refuse M clone dt-a dt-x --snapshot "$SNAP" || return 1
-    local files; files=$(ls "$LIB/dt-a" | grep -v cidata.iso | tr '\n' ' ')
-    [ "$files" = "nvram.bin vm.yaml " ] || { echo "folder holds: $files"; return 1; }
-    grep -q "^disposable:" "$LIB/dt-a/vm.yaml" && ! grep -q "^linked:" "$LIB/dt-a/vm.yaml" || { echo "vm.yaml kind wrong"; return 1; }
+    root_same || return 1
+    [ "$(defs)" = "dt-a.yaml dt-b.yaml dt-c.yaml dt-d.yaml " ] || { echo "definitions: $(defs)"; return 1; }
+    [ -z "$(cache_names)" ] || { echo "lazy_cache holds more than definitions: $(cache_names)"; return 1; }
+    grep -q "^disposable:" "$(vmfile dt-a)" && ! grep -q "^linked:" "$(vmfile dt-a)" || { echo "definition kind wrong"; return 1; }
     # Unique identities: MAC, machine identifier, address — across the clones and the base.
     local macs ids ips
     macs=$(for v in "$BASE" dt-a dt-b dt-c dt-d; do yaml "$v" macAddress; done | sort | uniq -d)
@@ -100,7 +109,7 @@ t_create() {
     [ -z "$macs$ids$ips" ] || { echo "duplicate identity: $macs $ids $ips"; return 1; }
     [ "$(yaml dt-a pendingHostname)" = "dt-a" ] || { echo "hostname not pending"; return 1; }
     base_same || return 1
-    echo "4 clones: vm.yaml + nvram only; distinct MAC, machine ID, address; base unchanged"
+    echo "4 clones: only lazy_cache/clones/dt-*.yaml written, library root unchanged; distinct MAC, machine ID, address; base unchanged"
 }
 
 t_machines_table() {
@@ -139,13 +148,15 @@ t_first_run() {
     [ "$h" = "dt-a" ] || { echo "guest hostname is '$h'"; return 1; }
     [ "$(share_of dt-a)" = "$(mib 256)" ] || { echo "RAM share $(share_of dt-a)"; return 1; }
     M machines --json | jq -e '.[] | select(.name == "dt-a") | .state == "running"' >/dev/null || { echo "table state not running"; return 1; }
+    root_same || return 1
+    [ -f "$CACHE/dt-a/nvram.bin" ] && [ -f "$CACHE/dt-a/.lock" ] || { echo "no runtime folder in lazy_cache: $(cache_names)"; return 1; }
     local net="address $(ip_of dt-a)"
     if grep -q "framework's NAT" "$LOGS/dt-a.log"; then
         net="framework NAT (private network held by another process)"
     else
         g dt-a "ip -4 addr show enp0s1 | grep -q '$(ip_of dt-a)/'" || { echo "guest address is not $(ip_of dt-a)"; return 1; }
     fi
-    echo "booted; hostname dt-a, $net, RAM share 256 MiB"
+    echo "booted; hostname dt-a, $net, RAM share 256 MiB; library root unchanged, runtime folder in lazy_cache"
 }
 
 t_refusals_running() {
@@ -163,7 +174,8 @@ t_spill_big_file() {
     local w r1 r2
     w=$(g dt-a "dd if=/dev/urandom of=/root/big bs=1M count=$BIG_MB status=none && sync && sha256sum /root/big | cut -c1-64" 900) || { echo "write failed"; return 1; }
     [ "$(unlinked_spill "$p")" -ge 1 ] || { echo "no unlinked spill file open"; return 1; }
-    [ -z "$(cache_names)" ] || { echo "names in lazy_cache: $(cache_names)"; return 1; }
+    [ -z "$(spill_names)" ] || { echo "spill file has a name: $(spill_names)"; return 1; }
+    root_same || return 1
     r1=$(g dt-a "echo 3 > /proc/sys/vm/drop_caches; sha256sum /root/big | cut -c1-64" 900)
     r2=$(g dt-a "echo 3 > /proc/sys/vm/drop_caches; sha256sum /root/big | cut -c1-64" 900)
     [ -n "$w" ] && [ "$w" = "$r1" ] && [ "$r1" = "$r2" ] || { echo "checksums differ: $w / $r1 / $r2"; return 1; }
@@ -190,9 +202,11 @@ t_stop_clean() {
     halt dt-a || return 1
     kill -0 "$p" 2>/dev/null && { echo "process still alive"; return 1; }
     [ -z "$(cache_names)" ] || { echo "left in lazy_cache: $(cache_names)"; return 1; }
+    [ "$(defs)" = "dt-a.yaml dt-b.yaml dt-c.yaml dt-d.yaml " ] || { echo "definitions: $(defs)"; return 1; }
     [ "$(used)" = "0" ] || { echo "RAM still accounted: $(used)"; return 1; }
+    root_same || return 1
     base_same || return 1
-    echo "process gone; lazy_cache empty; RAM returned; base files identical"
+    echo "process gone; lazy_cache holds only the definitions; RAM returned; library root and base files unchanged"
 }
 
 t_second_run_clean() {
@@ -211,30 +225,36 @@ t_kill9_midwrite() {
     sleep 12
     [ "$(unlinked_spill "$p")" -ge 1 ] || echo "(note: no spill yet at kill time)"
     kill -9 "$p"; wait_exit "$p" 20 || { echo "process survived kill -9"; return 1; }
-    [ -z "$(cache_names)" ] || { echo "left in lazy_cache: $(cache_names)"; return 1; }
+    [ -z "$(spill_names)" ] || { echo "spill file left: $(spill_names)"; return 1; }
     [ "$(used)" = "0" ] || { echo "dead process still accounted: $(used)"; return 1; }
+    local leftover; leftover=$(cache_names)        # its runtime folder: removed by the next start
     base_same || return 1
     # A leftover file of a dead process is removed by the next start.
     local dead=99999; while kill -0 $dead 2>/dev/null; do dead=$((dead+1)); done
     mkdir -p "$CACHE"; : > "$CACHE/cache-$dead-stale1"
     boot dt-a || return 1
     [ ! -e "$CACHE/cache-$dead-stale1" ] || { echo "stale file not removed at start"; return 1; }
+    [ "$(spill_names)" = "" ] || { echo "spill names: $(spill_names)"; return 1; }
     g dt-a "test ! -e /root/killmarker && test ! -e /root/k" || { echo "writes survived kill -9"; return 1; }
     [ "$(share_of dt-a)" = "$(mib 256)" ] || { echo "share after restart: $(share_of dt-a)"; return 1; }
     halt dt-a || return 1
     [ "$(used)" = "0" ] || { echo "RAM still accounted: $(used)"; return 1; }
-    echo "kill -9 mid-write: nothing left, no RAM accounted, base identical; stale file removed and clean next run"
+    [ -z "$(cache_names)" ] || { echo "left in lazy_cache: $(cache_names)"; return 1; }
+    echo "kill -9 mid-write: no spill file, no RAM accounted, base identical; leftover [${leftover% }] and a stale file removed by the next start, which was clean"
 }
 
 t_error_exit() {
+    # A runtime folder left by a process that ended (unlocked) goes at the next start.
+    mkdir -p "$CACHE/dt-zz"; : > "$CACHE/dt-zz/.lock"; : > "$CACHE/dt-zz/nvram.bin"
     local saved; saved=$(yaml dt-b cpuCount)
-    sed -i '' -E "s/^cpuCount: .*/cpuCount: 999/" "$LIB/dt-b/vm.yaml"
+    sed -i '' -E "s/^cpuCount: .*/cpuCount: 999/" "$(vmfile dt-b)"
     timeout 120 "$MACVM" run dt-b --headless >"$LOGS/dt-b-error.log" 2>&1; local rc=$?
-    sed -i '' -E "s/^cpuCount: .*/cpuCount: $saved/" "$LIB/dt-b/vm.yaml"
+    sed -i '' -E "s/^cpuCount: .*/cpuCount: $saved/" "$(vmfile dt-b)"
     [ $rc -ne 0 ] || { echo "run with 999 CPUs succeeded"; return 1; }
+    [ ! -e "$CACHE/dt-zz" ] || { echo "stale runtime folder not removed"; return 1; }
     [ -z "$(cache_names)" ] || { echo "left in lazy_cache: $(cache_names)"; return 1; }
     [ "$(used)" = "0" ] || { echo "RAM still accounted: $(used)"; return 1; }
-    echo "failed start (exit $rc: $(tail -1 "$LOGS/dt-b-error.log" | cut -c1-60)): nothing left, no RAM accounted"
+    echo "failed start (exit $rc: $(tail -1 "$LOGS/dt-b-error.log" | cut -c1-60)): nothing left, no RAM accounted; a stale runtime folder was removed"
 }
 
 t_quota() {
@@ -266,9 +286,12 @@ t_quota() {
 }
 
 # A small volume for lazy_cache, to fill it.
-FULL_DMG="$LOGS/full.dmg"; FULL_MNT="$LOGS/full"; CACHE_MOVED="$CACHE.moved"
+FULL_DMG="$LOGS/full.dmg"; FULL_MNT="$LOGS/full"; CACHE_MOVED="$LOGS/lazy_cache.moved"
 full_mounted() { [ -d "$FULL_MNT" ] && [ "$(stat -f %d "$FULL_MNT")" != "$(stat -f %d "$LOGS")" ]; }
 full_volume_off() {     # also from cleanup (tests run in subshells): idempotent
+    if full_mounted && [ -d "$FULL_MNT/clones" ] && [ -d "$CACHE_MOVED" ]; then
+        rm -rf "$CACHE_MOVED/clones"; cp -R "$FULL_MNT/clones" "$CACHE_MOVED/"
+    fi
     full_mounted && hdiutil detach "$FULL_MNT" -force >/dev/null 2>&1
     [ -L "$CACHE" ] && rm -f "$CACHE"
     [ -n "$CACHE_MOVED" ] && [ -d "$CACHE_MOVED" ] && mv "$CACHE_MOVED" "$CACHE"
@@ -280,6 +303,7 @@ t_disk_full() {
     mkdir -p "$FULL_MNT"; hdiutil attach "$FULL_DMG" -nobrowse -mountpoint "$FULL_MNT" >/dev/null || return 1
     rm -rf "$CACHE_MOVED"; [ -d "$CACHE" ] && mv "$CACHE" "$CACHE_MOVED"
     ln -s "$FULL_MNT" "$CACHE" || return 1
+    cp -R "$CACHE_MOVED/clones" "$FULL_MNT/" || return 1      # the definitions live there too
     M cache set --total 4G --per-vm 64M >/dev/null || return 1
     M set dt-a --memory 2 >/dev/null || return 1
     boot dt-a || return 1
@@ -299,6 +323,7 @@ t_disk_full() {
     full_mounted || { echo "volume not mounted"; return 1; }
     M stop dt-a --force >/dev/null 2>&1; wait_exit "$p" 60 || return 1
     [ -z "$(cache_names)" ] || { echo "left on the volume: $(cache_names)"; return 1; }
+    root_same || return 1
     local freeKB; freeKB=$(df -k "$FULL_MNT" | awk 'NR==2 {print $4}')
     [ "$(used)" = "0" ] || { echo "RAM still accounted: $(used)"; return 1; }
     base_same || return 1
@@ -319,23 +344,27 @@ t_ro_base() {
     halt dt-ro || return 1
     local after; after=$(M debug qcow2 info "$img" | grep " name=$SNAP ")
     M delete dt-ro >/dev/null || return 1
+    root_same || return 1
     [ "$modes" = "ar " ] || { echo "image opened with modes: $modes"; return 1; }
     [ -n "$before" ] && [ "$before" = "$after" ] || { echo "snapshot entry changed: $before / $after"; return 1; }
     echo "$RO_BASE/disk0.qcow2 open read-only (lsof: r) while in use by others; snapshot entry unchanged"
 }
 
 t_delete() {
-    local v; for v in dt-a dt-b dt-c dt-d; do need M delete "$v" >/dev/null || return 1; [ ! -e "$LIB/$v" ] || return 1; done
+    local v; for v in dt-a dt-b dt-c dt-d; do need M delete "$v" >/dev/null || return 1; [ ! -e "$CACHE/clones/$v.yaml" ] || return 1; done
+    [ -z "$(ls -A "$CACHE" 2>/dev/null)" ] || { echo "lazy_cache not empty: $(ls -A "$CACHE" | tr '\n' ' ')"; return 1; }
+    root_same || return 1
     M snapshot "$BASE" list | grep -q "^$SNAP" || { echo "$SNAP is gone"; return 1; }
     base_same || return 1
-    echo "4 disposable clones deleted (folders gone); $BASE@$SNAP and every base file unchanged"
+    echo "4 disposable clones deleted: lazy_cache empty (${CACHE##*/} $( [ -e "$CACHE" ] && echo 'empty' || echo 'removed')), library root and $BASE@$SNAP unchanged"
 }
 
 # ---------------------------------------------------------------- run
 
 for v in dt-a dt-b dt-c dt-d dt-ro dt-x; do
-    [ -e "$LIB/$v" ] && { echo "$LIB/$v exists: remove leftovers first"; exit 2; }
+    { [ -e "$LIB/$v" ] || [ -e "$CACHE/clones/$v.yaml" ]; } && { echo "$v exists: remove leftovers first"; exit 2; }
 done
+ROOT0=$(root_entries)
 SAVED_CACHE_YAML=$( [ -f "$LIB/cache.yaml" ] && cat "$LIB/cache.yaml" )
 trap 'cleanup; exit 130' INT TERM
 echo "computing checksums of $BASE's files…"

@@ -190,10 +190,10 @@ struct NameSheet: View {
     }
 }
 
-/// Makes a VM that runs on a snapshot: a folder with vm.yaml and NVRAM,
-/// no disk copy.  A linked clone keeps its changes in the base's disk
-/// files; a disposable clone writes no disk file and drops its changes
-/// when it stops.
+/// Makes a VM that runs on a snapshot, with no disk copy.  A linked clone
+/// is a folder with vm.yaml and NVRAM and keeps its changes in the base's
+/// disk files; a disposable clone is only a definition in lazy_cache/,
+/// writes no disk file and drops its changes when it stops.
 struct CreateLinkedVMSheet: View {
     enum Kind: Hashable { case linked, disposable }
 

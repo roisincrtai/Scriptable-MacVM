@@ -59,13 +59,36 @@ struct DisposableCacheConfig: Codable, Equatable {
 /// `<library>/lazy_cache/`: where caches spill when their RAM share is
 /// full.  Files there are unlinked as soon as they are created; anything
 /// left is from a process that no longer runs.
+///
+///     clones/<name>.yaml   a disposable clone's definition (its vm.yaml)
+///     <name>/              its runtime folder while it runs: NVRAM copy,
+///                          sockets, lock, guest tools (removed at stop)
+///     cache-<pid>-XXXXXX   spill files (unlinked as soon as created)
+///     .ram-shares          the RAM pool's ledger (removed when empty)
 enum LazyCache {
-    static var directory: URL { Library.root.appendingPathComponent("lazy_cache", isDirectory: true) }
+    static var directory: URL { Library.lazyCache(in: Library.root) }
     static var pool: RAMPool { RAMPool(ledger: directory.appendingPathComponent(".ram-shares")) }
 
-    /// Removes leftover cache files of processes that have ended.
-    static func removeStale() {
-        BlockCache.removeStaleFiles(in: directory)
+    /// Removes what processes that ended left behind: spill files and
+    /// runtime folders nobody holds the lock of.
+    static func removeStale(in dir: URL = directory) {
+        BlockCache.removeStaleFiles(in: dir)
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where name != "clones" && !name.hasPrefix(".") {
+            let sub = dir.appendingPathComponent(name, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: sub.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let lock = sub.appendingPathComponent(".lock").path
+            let fd = open(lock, O_RDONLY)
+            if fd < 0 {
+                // No lock (yet): leave a folder that may be being set up right now.
+                let age = (try? fm.attributesOfItem(atPath: sub.path)[.modificationDate] as? Date).map { -$0.timeIntervalSinceNow } ?? 0
+                if age > 60 { try? fm.removeItem(at: sub) }
+                continue
+            }
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { try? fm.removeItem(at: sub) }     // removed while we hold it
+            close(fd)
+        }
     }
 }
 

@@ -145,10 +145,18 @@ struct SnapshotMeta: Codable {
 ///     snapshots/<snap>/   nvram.bin (and State.vzvmsave for live snapshots)
 ///     guest-tools/        regenerated each boot; shared read-only as "macvm-tools"
 ///     .lock, control.sock, nbd.sock   runtime only
+///
+/// A disposable clone has no folder in the library: its definition is
+/// <library>/lazy_cache/clones/<name>.yaml, and `url` is its runtime folder
+/// <library>/lazy_cache/<name>/ (NVRAM copy, sockets, lock, guest tools),
+/// which exists only while it runs or is locked.
 struct VMBundle {
     let url: URL
+    /// A disposable clone's definition file (its vm.yaml).
+    var definitionURL: URL? = nil
 
-    var settingsURL: URL      { url.appendingPathComponent("vm.yaml") }
+    var isDisposableClone: Bool { definitionURL != nil }
+    var settingsURL: URL      { definitionURL ?? url.appendingPathComponent("vm.yaml") }
     var auxStorageURL: URL    { url.appendingPathComponent("nvram.bin") }
     func diskURL(_ index: Int) -> URL { url.appendingPathComponent("disk\(index).qcow2") }
     var guestToolsURL: URL    { url.appendingPathComponent("guest-tools") }
@@ -165,16 +173,26 @@ struct VMBundle {
     var name: String          { url.lastPathComponent }
 
     var exists: Bool {
-        FileManager.default.fileExists(atPath: settingsURL.path)
+        if let d = definitionURL { return FileManager.default.fileExists(atPath: d.path) }
+        return FileManager.default.fileExists(atPath: settingsURL.path)
             || FileManager.default.fileExists(atPath: url.appendingPathComponent(Legacy.settings).path)
     }
 
     var isInstalled: Bool { (try? loadSettings())?.installed == true }
 
-    /// Another VM folder next to this one.
-    func sibling(_ name: String) -> VMBundle {
-        VMBundle(url: url.deletingLastPathComponent().appendingPathComponent(name, isDirectory: true))
+    /// The library this VM is in.
+    var libraryRoot: URL {
+        if let d = definitionURL { return d.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent() }
+        return url.deletingLastPathComponent()
     }
+
+    /// Another VM of the same library (a folder, or a disposable clone).
+    func sibling(_ name: String) -> VMBundle {
+        Library.bundle(named: name, in: libraryRoot)
+    }
+
+    /// Everything this VM has on disk (for host space shown in tables).
+    var footprintURLs: [URL] { [definitionURL, url].compactMap { $0 } }
 
     /// The folder whose disk<N>.qcow2 hold this VM's disks.
     func storage(_ settings: VMSettings) -> VMBundle {
@@ -215,6 +233,9 @@ struct VMBundle {
     }
 
     func save(_ settings: VMSettings) throws {
+        if let d = definitionURL {
+            try FileManager.default.createDirectory(at: d.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
         let enc = YAMLEncoder()
         enc.headerComment = "MacVM virtual machine \"\(name)\". Edit only while the VM is stopped."
         try enc.encode(settings).write(to: settingsURL, atomically: true, encoding: .utf8)
@@ -302,6 +323,7 @@ struct VMBundle {
     /// per-snapshot meta.json/settings.json into vm.yaml, and renames
     /// AuxiliaryStorage to nvram.bin.  No-op once vm.yaml exists.
     func migrateIfNeeded() throws {
+        guard definitionURL == nil else { return }
         let fm = FileManager.default
         let legacySettings = url.appendingPathComponent(Legacy.settings)
         guard !fm.fileExists(atPath: settingsURL.path), fm.fileExists(atPath: legacySettings.path) else { return }
@@ -352,9 +374,13 @@ struct VMBundle {
     }
 }
 
-/// Host bytes allocated to the files under `url` (0 if it does not exist).
+/// Host bytes allocated to the files under `url`, or to `url` itself if it
+/// is a file (0 if it does not exist).
 func allocatedBytes(under url: URL) -> UInt64 {
     let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .isRegularFileKey]
+    if let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true {
+        return UInt64(v.totalFileAllocatedSize ?? 0)
+    }
     guard let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys) else { return 0 }
     var total: UInt64 = 0
     for case let f as URL in e {

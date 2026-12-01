@@ -66,16 +66,21 @@ enum VMOps {
 
     // MARK: Rename
 
-    /// Renames a stopped VM (its folder).  Linked clones that point at it
+    /// Renames a stopped VM (its folder, or a disposable clone's definition).  Linked clones that point at it
     /// (as parent or as the owner of their disk files) follow.
     static func renameVM(_ bundle: VMBundle, to newName: String) throws {
         try Library.validate(name: newName)
-        let dest = bundle.sibling(newName)
-        guard !FileManager.default.fileExists(atPath: dest.url.path) else { throw MacVMError("\(dest.url.path) already exists") }
+        guard !Library.nameTaken(newName, in: bundle.libraryRoot) else { throw MacVMError("a VM named \"\(newName)\" already exists") }
         try refuseIfRunningLinked(bundle)
         let children = linkedChildren(of: bundle), dependents = linkedDependents(of: bundle)
         try withLock(bundle, "rename") {
-            try FileManager.default.moveItem(at: bundle.url, to: dest.url)
+            if let def = bundle.definitionURL {
+                // A disposable clone is its definition file.
+                try Library.validateDisposable(name: newName)
+                try FileManager.default.moveItem(at: def, to: Library.disposableBundle(named: newName, in: bundle.libraryRoot).definitionURL!)
+            } else {
+                try FileManager.default.moveItem(at: bundle.url, to: bundle.libraryRoot.appendingPathComponent(newName, isDirectory: true))
+            }
         }
         for c in Set((children + dependents).map(\.url)).map({ VMBundle(url: $0) }) {
             try c.update { s in
@@ -144,16 +149,15 @@ enum VMOps {
     @discardableResult
     static func clone(_ source: VMBundle, snapshot: String, name: String, hostname: String? = nil) throws -> VMSettings {
         try Library.validate(name: name)
-        let dest = source.sibling(name)
-        guard !FileManager.default.fileExists(atPath: dest.url.path) else {
-            throw MacVMError("\(dest.url.path) already exists")
-        }
+        guard !Library.nameTaken(name, in: source.libraryRoot) else { throw MacVMError("a VM named \"\(name)\" already exists") }
+        let dest = VMBundle(url: source.libraryRoot.appendingPathComponent(name, isDirectory: true))
         let host = hostname ?? name
         guard isHostname(host) else {
             throw MacVMError("computer names may use letters, digits and '-' (got \"\(host)\")")
         }
         let src = try source.loadSettings()
         guard src.installed == true else { throw MacVMError("\(source.name) is not installed yet") }
+        guard src.disposable == nil else { throw MacVMError("\(source.name) is a disposable clone: it has no snapshots") }
         let meta = try SnapshotStore(bundle: source).meta(snapshot)
         let disks = Array(try source.openDisks(src).prefix(meta.diskCount ?? src.diskSizes.count))
         let head = "clone:" + UUID().uuidString.lowercased()
@@ -203,7 +207,8 @@ enum VMOps {
 
     /// Creates disposable clone `name` of `source` at its snapshot
     /// `snapshot`.  Nothing is written to any disk file, now or when it
-    /// runs: its folder holds vm.yaml and NVRAM, and each run reads the
+    /// runs, and nothing outside lazy_cache/: it is just its definition,
+    /// lazy_cache/clones/<name>.yaml, and each run reads the
     /// snapshot and keeps its writes in a block cache that is dropped when
     /// it stops.  Otherwise it is a machine of its own like a linked clone
     /// (machine identifier, MAC address, NAT address, computer name — set
@@ -211,10 +216,9 @@ enum VMOps {
     @discardableResult
     static func cloneDisposable(_ source: VMBundle, snapshot: String, name: String, hostname: String? = nil) throws -> VMSettings {
         try Library.validate(name: name)
-        let dest = source.sibling(name)
-        guard !FileManager.default.fileExists(atPath: dest.url.path) else {
-            throw MacVMError("\(dest.url.path) already exists")
-        }
+        try Library.validateDisposable(name: name)
+        guard !Library.nameTaken(name, in: source.libraryRoot) else { throw MacVMError("a VM named \"\(name)\" already exists") }
+        let dest = Library.disposableBundle(named: name, in: source.libraryRoot)
         let host = hostname ?? name
         guard isHostname(host) else {
             throw MacVMError("computer names may use letters, digits and '-' (got \"\(host)\")")
@@ -230,11 +234,10 @@ enum VMOps {
         let sizes = try (0..<count).map { i in try QCOW2SnapshotReader(url: store.diskURL(i), entry: entry).size }
         guard !sizes.isEmpty else { throw MacVMError("snapshot \"\(snapshot)\" has no disks") }
 
+        // Only its definition is written (lazy_cache/clones/<name>.yaml): the
+        // NVRAM is copied from the snapshot at each start, into its runtime
+        // folder, and the Linux seed is the parent's (read-only).
         do {
-            try dest.createDirectory()
-            let nvram = SnapshotStore(bundle: source).directory(snapshot).appendingPathComponent(source.auxStorageURL.lastPathComponent)
-            try copyFileData(FileManager.default.fileExists(atPath: nvram.path) ? nvram : source.auxStorageURL,
-                             to: dest.auxStorageURL)
             var s = src
             s.macAddress = VZMACAddress.randomLocallyAdministered().string
             s.machineIdentifier = src.usesGenericPlatform ? VZGenericMachineIdentifier().dataRepresentation
@@ -252,20 +255,17 @@ enum VMOps {
             s.linked = nil
             s.disposable = DisposableClone(parent: source.name, snapshot: snapshot, storage: store.name, entry: entry)
             try dest.save(s)
-            if src.usesGenericPlatform, FileManager.default.fileExists(atPath: source.seedURL.path) {
-                try copyFileData(source.seedURL, to: dest.seedURL)
-                chmod(dest.seedURL.path, 0o600)
-            }
             try PrivateNetwork.ensureAddress(dest)
             return try dest.loadSettings()
         } catch {
-            try? FileManager.default.removeItem(at: dest.url)
+            if let def = dest.definitionURL { try? FileManager.default.removeItem(at: def) }
+            Library.removeEmptyDefinitions(in: source.libraryRoot)
             throw error
         }
     }
 
-    /// Puts a disposable clone's NVRAM back to its snapshot's (each run
-    /// starts from the snapshot).
+    /// Copies its snapshot's NVRAM into a disposable clone's runtime folder
+    /// (each run starts from the snapshot).
     static func resetDisposableNVRAM(_ bundle: VMBundle, _ d: DisposableClone) throws {
         let parent = bundle.sibling(d.parent)
         let saved = SnapshotStore(bundle: parent).directory(d.snapshot).appendingPathComponent(bundle.auxStorageURL.lastPathComponent)
@@ -296,10 +296,9 @@ enum VMOps {
         }
     }
 
+    /// The other VMs of the library (folders and disposable clones).
     private static func siblings(of bundle: VMBundle) -> [VMBundle] {
-        let parent = bundle.url.deletingLastPathComponent()
-        let urls = (try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)) ?? []
-        return urls.map { VMBundle(url: $0) }.filter { $0.url.lastPathComponent != bundle.name && $0.exists }
+        Library.all(in: bundle.libraryRoot).filter { $0.name != bundle.name }
     }
 
     /// Deletes a stopped VM.  A linked clone gives its disks (heads) and its
@@ -311,9 +310,14 @@ enum VMOps {
             let kind = (try? child.loadSettings())?.kindName ?? "linked clone"
             throw MacVMError("\(child.name) is a \(kind) of \(bundle.name): delete it first")
         }
+        if let def = bundle.definitionURL {
+            // Its definition is all it has (the lock's release removes its runtime folder).
+            try withLock(bundle, "delete") { try FileManager.default.removeItem(at: def) }
+            Library.removeEmptyDefinitions(in: bundle.libraryRoot)
+            return
+        }
         let linked = try withLock(bundle, "delete") { () -> Bool in
             let s = try bundle.loadSettings()
-            if s.disposable != nil { return true }          // nothing in any disk file
             if s.linked != nil {
                 for disk in try bundle.openDisks(s) {
                     for snap in s.snapshots ?? [] where disk.hasSnapshot(snap.name) { try disk.deleteSnapshot(snap.name) }

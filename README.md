@@ -59,12 +59,17 @@ another).
 A linked clone's folder holds only `vm.yaml` (with a `linked:` entry naming
 its parent VM, the snapshot it runs on, and the VM whose disk files hold its
 data) and `nvram.bin`: its disks are heads inside the base VM's qcow2 files.
-A disposable clone's folder is the same, with a `disposable:` entry instead.
+A disposable clone has no folder: everything of it is in `lazy_cache/`, see
+below.
 
 `network.yaml` in the library root holds the network settings shared by all
-VMs; `cache.yaml` the RAM limits of disposable clones; `lazy_cache/` is
-where their caches spill (files there are deleted as soon as they are
-created, see below).
+VMs; `cache.yaml` the RAM limits of disposable clones.
+
+`lazy_cache/` holds what disposable clones have on disk, and nothing else
+does: `clones/<name>.yaml` (a clone's definition, its `vm.yaml`), `<name>/`
+while it runs (NVRAM copied from its snapshot, sockets, lock; removed when it
+stops) and spill files (deleted as soon as they are created). It is removed
+when the last disposable clone is deleted.
 
 macOS restore images download to `~/Downloads`, resumably, and are reused.
 
@@ -134,7 +139,7 @@ belongs to the source's hardware identity, so a linked VM boots afresh.
 
 A disposable clone is made the same way (Create VM › Disposable clone, or
 `clone --disposable`) and is a machine of its own in the same sense, but
-writes no disk file at all. It reads its snapshot's clusters (read-only, no
+writes no disk file at all, and nothing outside `lazy_cache/`. It reads its snapshot's clusters (read-only, no
 lock: they never change while the snapshot exists) and keeps the guest's
 writes in a block cache: in RAM up to its share (most recently and often
 used blocks first), the rest in a temporary file in `lazy_cache/`, created
@@ -309,5 +314,7 @@ concurrent writes into the shared image, and the image check afterwards.
 `tests/product/disposable-tests.sh` boots disposable clones of a Linux VM
 with `macvm run` in a test library and checks that the base's files stay
 byte-identical (heavy writes, kill -9 mid-write, a full `lazy_cache`
-volume), that nothing is left in `lazy_cache`, the RAM accounting with
-several clones, refusals, the machines table, and that each run starts clean.
+volume), that a disposable clone changes nothing in the library outside
+`lazy_cache` and leaves only its definition there when stopped (nothing once
+deleted), the RAM accounting with several clones, refusals, the machines
+table, and that each run starts clean.

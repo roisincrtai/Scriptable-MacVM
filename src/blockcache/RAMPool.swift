@@ -6,7 +6,8 @@ import Foundation
 /// ledger file under an exclusive lock; a share whose process has ended is
 /// ignored, so a crash never leaks quota.
 ///
-/// Ledger lines: "<pid> <token> <bytes> <owner>".
+/// Ledger lines: "<pid> <token> <bytes> <owner>".  The file is removed when
+/// no share is left, so an idle pool leaves nothing on disk.
 public struct RAMPool {
     public struct Share: Equatable {
         public let pid: pid_t
@@ -36,13 +37,15 @@ public struct RAMPool {
 
     /// Live shares.
     public func shares() -> [Share] {
-        (try? locked { $0 }) ?? []
+        guard FileManager.default.fileExists(atPath: ledger.path) else { return [] }
+        return (try? locked { $0 }) ?? []
     }
 
     /// Bytes held by live shares.
     public func used() -> Int { shares().reduce(0) { $0 + $1.bytes } }
 
     func release(_ share: Share) {
+        guard FileManager.default.fileExists(atPath: ledger.path) else { return }
         _ = try? locked { shares in shares.removeAll { $0.token == share.token } }
     }
 
@@ -50,13 +53,23 @@ public struct RAMPool {
     /// what it leaves.
     private func locked<T>(_ body: (inout [Share]) throws -> T) throws -> T {
         try FileManager.default.createDirectory(at: ledger.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let fd = open(ledger.path, O_RDWR | O_CREAT, 0o644)
-        guard fd >= 0 else { throw BlockCacheError("cannot open \(ledger.path): \(String(cString: strerror(errno)))") }
-        defer { close(fd) }
-        while flock(fd, LOCK_EX) != 0 {
-            guard errno == EINTR else { throw BlockCacheError("cannot lock \(ledger.path): \(String(cString: strerror(errno)))") }
+        var fd: Int32 = -1
+        // The holder of the lock may remove the file (pool empty): if the
+        // file we locked is no longer the one at the path, start over.
+        while true {
+            fd = open(ledger.path, O_RDWR | O_CREAT, 0o644)
+            guard fd >= 0 else { throw BlockCacheError("cannot open \(ledger.path): \(String(cString: strerror(errno)))") }
+            while flock(fd, LOCK_EX) != 0 {
+                guard errno == EINTR else {
+                    close(fd)
+                    throw BlockCacheError("cannot lock \(ledger.path): \(String(cString: strerror(errno)))")
+                }
+            }
+            var a = stat(), b = stat()
+            if fstat(fd, &a) == 0, stat(ledger.path, &b) == 0, a.st_ino == b.st_ino, a.st_dev == b.st_dev { break }
+            close(fd)
         }
-        defer { flock(fd, LOCK_UN) }
+        defer { close(fd) }                          // also drops the lock
         var data = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         var off: off_t = 0
@@ -72,9 +85,13 @@ public struct RAMPool {
             return Share(pid: pid, token: String(f[1]), bytes: bytes, owner: f.count > 3 ? String(f[3]) : "")
         }.filter { BlockCache.processIsAlive($0.pid) }
         let result = try body(&shares)
-        let text = shares.map { "\($0.pid) \($0.token) \($0.bytes) \($0.owner)\n" }.joined()
-        ftruncate(fd, 0)
-        _ = text.withCString { pwrite(fd, $0, strlen($0), 0) }
+        if shares.isEmpty {
+            unlink(ledger.path)                      // still locked: nobody reads it half-gone
+        } else {
+            let text = shares.map { "\($0.pid) \($0.token) \($0.bytes) \($0.owner)\n" }.joined()
+            ftruncate(fd, 0)
+            _ = text.withCString { pwrite(fd, $0, strlen($0), 0) }
+        }
         return result
     }
 }

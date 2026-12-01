@@ -76,6 +76,7 @@ final class LibraryModel: ObservableObject {
         try Library.validate(name: name)
         try FileManager.default.createDirectory(at: Library.root, withIntermediateDirectories: true)
         let bundle = Library.bundle(name)
+        if bundle.isDisposableClone { throw MacVMError("a disposable clone named \"\(name)\" exists") }
         if bundle.exists && bundle.isInstalled && !options.force {
             throw MacVMError("a VM named \"\(name)\" already exists")
         }

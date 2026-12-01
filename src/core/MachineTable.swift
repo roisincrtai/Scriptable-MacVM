@@ -37,10 +37,10 @@ enum MachineTable {
     }
 
     /// - Parameters:
-    ///   - size: host bytes used under a folder (nil: unknown / not measured).
+    ///   - size: host bytes used by these files/folders (nil: unknown / not measured).
     ///   - state: a VM's state ("running", "stopped", …).
     ///   - load: a VM's settings (default: read its vm.yaml).
-    static func rows(_ bundles: [VMBundle], size: (URL) -> UInt64?, state: (VMBundle) -> String,
+    static func rows(_ bundles: [VMBundle], size: ([URL]) -> UInt64?, state: (VMBundle) -> String,
                      load: (VMBundle) -> VMSettings? = { try? $0.loadSettings() }) -> [Row] {
         let settings = Dictionary(bundles.map { ($0.name, load($0)) }, uniquingKeysWith: { a, _ in a })
         let names = Set(bundles.map(\.name))
@@ -53,7 +53,7 @@ enum MachineTable {
             out.append(Row(id: b.url.path, order: out.count + 1, name: b.name,
                            type: s?.disposable != nil ? "disposable clone" : s?.linked != nil ? "clone" : "base",
                            cpus: s?.cpuCount, disks: s.map { $0.diskSizes.count + ($0.nbdDisks?.count ?? 0) },
-                           storageBytes: size(b.url), state: state(b),
+                           storageBytes: size(b.footprintURLs), state: state(b),
                            parent: origin?.parent, snapshot: origin?.snapshot))
             let snaps = (s?.snapshots ?? []).sorted { $0.created < $1.created }
             let children = bundles.filter { (settings[$0.name] ?? nil)?.origin?.parent == b.name }
@@ -64,7 +64,7 @@ enum MachineTable {
                 let dir = store.directory(snap.name)
                 out.append(Row(id: snapshotID(b, snap.name), order: out.count + 1, name: "\(b.name) › \(snap.name)",
                                type: "snapshot", cpus: snap.cpuCount, disks: snap.diskCount ?? s?.diskSizes.count,
-                               storageBytes: FileManager.default.fileExists(atPath: dir.path) ? size(dir) : nil,
+                               storageBytes: FileManager.default.fileExists(atPath: dir.path) ? size([dir]) : nil,
                                state: snap.live ? "saved (live)" : "saved", parent: b.name, snapshot: snap.name))
                 for c in children where (settings[c.name] ?? nil)?.origin?.snapshot == snap.name { add(c) }
             }

@@ -63,6 +63,7 @@ final class InstallTask {
             guard VZVirtualMachine.isSupported else {
                 throw MacVMError("Virtualization is not supported on this Mac")
             }
+            if bundle.isDisposableClone { throw MacVMError("\(bundle.name) is a disposable clone") }
             if bundle.isInstalled && !options.force {
                 throw MacVMError("\(bundle.url.path) already has an installed guest (use --force to reinstall)")
             }

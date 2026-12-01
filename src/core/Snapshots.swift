@@ -4,15 +4,30 @@ import Foundation
 /// Exclusive lock held by the process that owns the VM (`run` or `install`).
 /// Snapshot commands use it to tell whether the guest is running and which
 /// process to signal for a live snapshot.
+///
+/// A disposable clone's lock lives in its runtime folder (lazy_cache/<name>/),
+/// created here and removed — with everything in it — when the lock is
+/// released, while still held, so nothing of it stays on disk.
 final class BundleLock {
     private let fd: Int32
+    private let removeOnRelease: URL?
 
-    private init(fd: Int32) { self.fd = fd }
-    deinit { close(fd) }
+    private init(fd: Int32, removeOnRelease: URL?) {
+        self.fd = fd
+        self.removeOnRelease = removeOnRelease
+    }
+
+    deinit {
+        if let dir = removeOnRelease { try? FileManager.default.removeItem(at: dir) }
+        close(fd)
+    }
 
     static func lockURL(_ bundle: VMBundle) -> URL { bundle.url.appendingPathComponent(".lock") }
 
     static func acquire(_ bundle: VMBundle, purpose: String) throws -> BundleLock {
+        if bundle.isDisposableClone {
+            try FileManager.default.createDirectory(at: bundle.url, withIntermediateDirectories: true)
+        }
         let fd = open(lockURL(bundle).path, O_RDWR | O_CREAT, 0o644)
         guard fd >= 0 else { throw MacVMError("cannot open \(lockURL(bundle).path): \(String(cString: strerror(errno)))") }
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
@@ -23,7 +38,7 @@ final class BundleLock {
         let text = "\(getpid()) \(purpose)\n"
         ftruncate(fd, 0)
         _ = text.withCString { write(fd, $0, strlen($0)) }
-        return BundleLock(fd: fd)
+        return BundleLock(fd: fd, removeOnRelease: bundle.isDisposableClone ? bundle.url : nil)
     }
 
     /// The process holding the lock, or nil if the VM is not in use.
