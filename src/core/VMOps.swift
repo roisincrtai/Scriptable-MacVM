@@ -157,7 +157,7 @@ enum VMOps {
                              to: dest.auxStorageURL)
             var s = src
             s.macAddress = VZMACAddress.randomLocallyAdministered().string
-            s.machineIdentifier = src.isLinux ? VZGenericMachineIdentifier().dataRepresentation
+            s.machineIdentifier = src.usesGenericPlatform ? VZGenericMachineIdentifier().dataRepresentation
                                               : VZMacMachineIdentifier().dataRepresentation
             s.snapshots = nil
             s.pendingHostname = host
@@ -174,7 +174,7 @@ enum VMOps {
                                    storage: source.storage(src).name, head: head)
             try dest.save(s)
             // A Linux clone keeps its base's cloud-init seed (same account and agent).
-            if src.isLinux, FileManager.default.fileExists(atPath: source.seedURL.path) {
+            if src.usesGenericPlatform, FileManager.default.fileExists(atPath: source.seedURL.path) {
                 try copyFileData(source.seedURL, to: dest.seedURL)
                 chmod(dest.seedURL.path, 0o600)
             }

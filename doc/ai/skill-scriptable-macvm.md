@@ -245,6 +245,14 @@ console, DHCP on any Ethernet interface (so clones keep working), the macvm
 shares at `/mnt/macvm`, and the guest agent as a systemd service on vsock.
 Drive the console like a person: `type`, `key`, `ocr`, `screenshot`.
 
+**FreeBSD** (`--os freebsd`): same generic platform and seed format. FreeBSD
+has no stock virtio-vsock, so its agent (`src/guest-agent/freebsd`: the same
+Python agent plus an rc.d service) listens on TCP port 7219 and accepts only
+the host (the private network's gateway); macvm connects to the guest's
+address. The seed installs `python3` with `pkg`. Booting stock FreeBSD on
+Virtualization.framework is experimental; this path has not been exercised on
+a FreeBSD guest yet.
+
 ### Give a guest a disk from an NBD server
 
 ```bash

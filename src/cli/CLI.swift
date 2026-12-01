@@ -18,7 +18,7 @@ enum CLI {
 
     VMs
       list [--json]                          all VMs, state, install progress
-      import NAME IMAGE [--cpus N] [--memory GB] [--disk GB]
+      import NAME IMAGE [--os linux|freebsd] [--cpus N] [--memory GB] [--disk GB]
                                              create a Linux VM from a cloud image (qcow2, including
                                              compressed clusters, or raw); cloud-init sets up the
                                              guest account, DHCP, shares at /mnt/macvm and the guest
@@ -288,6 +288,10 @@ enum CLI {
         let name = try p.required("NAME")
         let image = URL(fileURLWithPath: (try p.required("IMAGE") as NSString).expandingTildeInPath)
         var options = LinuxGuest.Options()
+        if let os = try p.value("--os") {
+            guard os == "linux" || os == "freebsd" else { throw MacVMError("--os must be linux or freebsd") }
+            options.os = os
+        }
         if let v = try p.int("--cpus") { options.cpus = v }
         if let v = try p.int("--memory") { options.memoryGB = UInt64(v) }
         if let v = try p.int("--disk") { options.diskGB = UInt64(v) }
@@ -307,7 +311,7 @@ enum CLI {
         FileHandle.standardError.write("\n".data(using: .utf8)!)
         try PrivateNetwork.ensureAddress(bundle)
         let s = try bundle.loadSettings()
-        print("imported \(name): Linux, \(s.cpuCount) CPU, \(formatBytes(s.memoryBytes)) RAM, \(formatBytes(s.diskBytes)) disk")
+        print("imported \(name): \(s.os ?? "linux"), \(s.cpuCount) CPU, \(formatBytes(s.memoryBytes)) RAM, \(formatBytes(s.diskBytes)) disk")
         print("start it with: macvm start \(name)   (cloud-init sets up the account and guest agent on first boot)")
     }
 

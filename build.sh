@@ -52,6 +52,10 @@ cp "$BIN/macvm-guest-agent" "$APP/Contents/MacOS/macvm-guest-agent"
 mkdir -p "$APP/Contents/Resources/linux-guest-agent"
 cp "$SRC/src/guest-agent/linux/macvm-guest-agent" "$SRC/src/guest-agent/linux/macvm-guest-agent.service" \
    "$APP/Contents/Resources/linux-guest-agent/"
+# The FreeBSD agent: the same script (cp follows the symlink) and an rc.d service.
+mkdir -p "$APP/Contents/Resources/freebsd-guest-agent"
+cp -L "$SRC/src/guest-agent/freebsd/macvm-guest-agent" "$SRC/src/guest-agent/freebsd/macvm_guest_agent" \
+   "$APP/Contents/Resources/freebsd-guest-agent/"
 
 codesign --force --sign - "$APP/Contents/MacOS/macvm-guest-agent"
 codesign --force --sign - --entitlements "$SRC/macvm.entitlements" "$APP"

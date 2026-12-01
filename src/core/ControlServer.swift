@@ -464,8 +464,8 @@ final class ControlServer {
 
     // MARK: Guest agent
 
-    private func openAgent() -> Result<(VZVirtioSocketConnection, LineChannel), Error> {
-        let result: Result<VZVirtioSocketConnection, Error>? = onMainAsync(timeout: 15) { s, reply in
+    private func openAgent() -> Result<(AgentLink, LineChannel), Error> {
+        let result: Result<AgentLink, Error>? = onMainAsync(timeout: 15) { s, reply in
             s.connectToAgent(completion: reply)
         }
         switch result {
@@ -540,7 +540,7 @@ final class ControlServer {
         let shown = (exec.user.map { "[\($0)] " } ?? "") + exec.argv.joined(separator: " ")
         _ = onMain { $0.note("exec \(shown)") }
 
-        let connection: VZVirtioSocketConnection
+        let connection: AgentLink
         let guest: LineChannel
         switch openAgent() {
         case .failure(let error):

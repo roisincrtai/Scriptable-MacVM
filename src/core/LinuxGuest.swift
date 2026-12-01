@@ -16,6 +16,9 @@ import Virtualization
 
 extension VMSettings {
     var isLinux: Bool { os == "linux" }
+    var isFreeBSD: Bool { os == "freebsd" }
+    /// Linux and FreeBSD guests: generic platform, UEFI, cloud-init seed.
+    var usesGenericPlatform: Bool { isLinux || isFreeBSD }
 }
 
 extension VMBundle {
@@ -35,6 +38,7 @@ let linuxShareTag = "macvm-share"
 
 enum LinuxGuest {
     struct Options {
+        var os = "linux"                // "linux" or "freebsd"
         var cpus = 4
         var memoryGB: UInt64 = 4
         var diskGB: UInt64 = 0          // 0: the image's own size
@@ -57,7 +61,7 @@ enum LinuxGuest {
                                       macAddress: VZMACAddress.randomLocallyAdministered().string,
                                       displayWidth: options.displayWidth, displayHeight: options.displayHeight,
                                       shares: [])
-            settings.os = "linux"
+            settings.os = options.os
             settings.network = options.network
             settings.machineIdentifier = VZGenericMachineIdentifier().dataRepresentation
             settings.guestAccount = GuestAccount(fullName: "MacVM", user: "macvm", password: GuestAccount.generatePassword())
@@ -81,8 +85,12 @@ enum LinuxGuest {
     /// Writes <vm>/cidata.iso: meta-data, user-data and network-config.
     static func writeSeed(bundle: VMBundle, settings: VMSettings, hostname: String) throws {
         guard let account = settings.guestAccount else { throw MacVMError("\(bundle.name) has no guest account") }
-        guard let agent = GuestTools.locateLinuxAgent() else {
-            throw MacVMError("the Linux guest agent is not in this build; build macvm with ./build.sh")
+        guard let agent = GuestTools.locateAgent(os: settings.os ?? "linux") else {
+            throw MacVMError("the \(settings.os ?? "linux") guest agent is not in this build; build macvm with ./build.sh")
+        }
+        if settings.isFreeBSD {
+            try writeFreeBSDSeed(bundle: bundle, account: account, agent: agent, hostname: hostname)
+            return
         }
         let agentScript = try Data(contentsOf: agent.script).base64EncodedString()
         let agentUnit = try String(contentsOf: agent.unit, encoding: .utf8)
@@ -165,6 +173,64 @@ enum LinuxGuest {
         chmod(out.path, 0o600)       // it holds the guest password
     }
 
+    /// FreeBSD seed (nuageinit / cloud-init NoCloud): the account, python3 and
+    /// the guest agent as an rc.d service on TCP (FreeBSD has no stock vsock).
+    /// Not yet exercised on a FreeBSD guest.
+    static func writeFreeBSDSeed(bundle: VMBundle, account: GuestAccount, agent: (script: URL, unit: URL),
+                                 hostname: String) throws {
+        let agentScript = try Data(contentsOf: agent.script).base64EncodedString()
+        let rcScript = try Data(contentsOf: agent.unit).base64EncodedString()
+        let userData = """
+        #cloud-config
+        hostname: \(hostname)
+        users:
+          - name: \(account.user)
+            gecos: \(account.fullName)
+            groups: wheel
+            shell: /bin/sh
+            plain_text_passwd: "\(account.password)"
+        write_files:
+          - path: /usr/local/libexec/macvm-guest-agent
+            permissions: "0755"
+            encoding: b64
+            content: \(agentScript)
+          - path: /usr/local/etc/rc.d/macvm_guest_agent
+            permissions: "0755"
+            encoding: b64
+            content: \(rcScript)
+        runcmd:
+          - env ASSUME_ALWAYS_YES=yes pkg install -y python3 sudo
+          - sh -c "echo '%wheel ALL=(ALL) NOPASSWD: ALL' > /usr/local/etc/sudoers.d/macvm"
+          - sysrc macvm_guest_agent_enable=YES
+          - service macvm_guest_agent start
+
+        """
+        try writeSeedImage(bundle: bundle, files: [
+            "meta-data": "instance-id: macvm-\(UUID().uuidString.lowercased())\nlocal-hostname: \(hostname)\n",
+            "user-data": userData,
+        ])
+    }
+
+    /// Writes <vm>/cidata.iso (ISO 9660, label "cidata") holding `files`.
+    static func writeSeedImage(bundle: VMBundle, files: [String: String]) throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("macvm-seed-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        for (name, text) in files { try text.write(to: dir.appendingPathComponent(name), atomically: true, encoding: .utf8) }
+        let out = bundle.seedURL
+        try? fm.removeItem(at: out)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        p.arguments = ["makehybrid", "-quiet", "-iso", "-joliet", "-default-volume-name", "cidata", "-o", out.path, dir.path]
+        try p.run()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0, fm.fileExists(atPath: out.path) else {
+            throw MacVMError("could not write the cloud-init seed (hdiutil exit \(p.terminationStatus))")
+        }
+        chmod(out.path, 0o600)       // it holds the guest password
+    }
+
     // MARK: - virtual hardware
 
     /// Platform, boot loader, display and input of a Linux guest.
@@ -197,11 +263,16 @@ enum LinuxGuest {
 
     // MARK: - guest commands
 
-    static func hostnameScript(_ name: String) -> String {
-        "hostnamectl set-hostname \(name) && (grep -q ' \(name)$' /etc/hosts || echo '127.0.1.1 \(name)' >> /etc/hosts)"
+    static func hostnameScript(_ name: String, os: String? = "linux") -> String {
+        if os == "freebsd" { return "sysrc hostname=\(name) && hostname \(name)" }
+        return "hostnamectl set-hostname \(name) && (grep -q ' \(name)$' /etc/hosts || echo '127.0.1.1 \(name)' >> /etc/hosts)"
     }
 
-    static func dnsScript(_ servers: [String]?) -> String {
+    static func dnsScript(_ servers: [String]?, os: String? = "linux") -> String {
+        if os == "freebsd" {
+            let list = (servers ?? []).map { "nameserver \($0)" }.joined(separator: "\\n")
+            return list.isEmpty ? "dhclient -r 2>/dev/null; true" : "printf '\(list)\\n' > /etc/resolv.conf"
+        }
         let list = (servers ?? []).joined(separator: " ")
         let iface = "$(ip -o route show default | awk '{print $5; exit}')"
         return list.isEmpty ? "resolvectl revert \(iface)" : "resolvectl dns \(iface) \(list)"

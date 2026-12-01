@@ -1,0 +1,23 @@
+#!/bin/sh
+#
+# PROVIDE: macvm_guest_agent
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+#
+# macvm guest agent for FreeBSD guests (rc.d).  FreeBSD has no stock
+# virtio-vsock, so the agent listens on TCP port 7219 and accepts only the
+# host (the default gateway of macvm's private network).  Needs python3.
+#
+#   sysrc macvm_guest_agent_enable=YES; service macvm_guest_agent start
+
+. /etc/rc.subr
+
+name=macvm_guest_agent
+rcvar=macvm_guest_agent_enable
+pidfile=/var/run/${name}.pid
+command=/usr/sbin/daemon
+command_args="-r -P ${pidfile} /usr/local/libexec/macvm-guest-agent --tcp 7219"
+
+load_rc_config $name
+: ${macvm_guest_agent_enable:=NO}
+run_rc_command "$1"

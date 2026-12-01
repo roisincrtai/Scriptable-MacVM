@@ -51,18 +51,24 @@ enum GuestTools {
     /// The Linux guest agent and its systemd unit: in
     /// MacVM.app/Contents/Resources/linux-guest-agent, or in the source tree
     /// (src/guest-agent/linux) during development.
-    static func locateLinuxAgent() -> (script: URL, unit: URL)? {
+    static func locateLinuxAgent() -> (script: URL, unit: URL)? { locateAgent(os: "linux") }
+
+    /// The agent script and its service file for a Linux (systemd unit) or
+    /// FreeBSD (rc.d script) guest.
+    static func locateAgent(os: String) -> (script: URL, unit: URL)? {
+        let folder = os == "freebsd" ? "freebsd-guest-agent" : "linux-guest-agent"
+        let unitName = os == "freebsd" ? "macvm_guest_agent" : "\(agentBinaryName).service"
         var dirs: [URL] = []
-        if let res = Bundle.main.resourceURL { dirs.append(res.appendingPathComponent("linux-guest-agent")) }
+        if let res = Bundle.main.resourceURL { dirs.append(res.appendingPathComponent(folder)) }
         // Run through the bin/macvm symlink, Bundle.main is not the app: go from
         // the real executable (MacVM.app/Contents/MacOS/MacVM) to Resources.
         let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
         dirs.append(exe.deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Resources/linux-guest-agent"))
+            .appendingPathComponent("Resources/\(folder)"))
         if let env = ProcessInfo.processInfo.environment["MACVM_LINUX_AGENT_DIR"] { dirs.append(URL(fileURLWithPath: env)) }
         for dir in dirs {
             let script = dir.appendingPathComponent(agentBinaryName)
-            let unit = dir.appendingPathComponent("\(agentBinaryName).service")
+            let unit = dir.appendingPathComponent(unitName)
             if FileManager.default.fileExists(atPath: script.path), FileManager.default.fileExists(atPath: unit.path) {
                 return (script, unit)
             }

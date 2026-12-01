@@ -305,7 +305,7 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
     /// Sets the guest's computer, local host and host names.
     func applyHostname(_ name: String, completion: @escaping (Error?) -> Void) {
         guard VMOps.isHostname(name) else { return completion(MacVMError("invalid computer name \"\(name)\"")) }
-        let script = settings.isLinux ? LinuxGuest.hostnameScript(name)
+        let script = settings.usesGenericPlatform ? LinuxGuest.hostnameScript(name, os: settings.os)
             : "scutil --set ComputerName \(name) && scutil --set LocalHostName \(name) && scutil --set HostName \(name)"
         runInGuest(["/bin/sh", "-c", script]) { result in
             switch result {
@@ -318,7 +318,7 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
 
     func applyDNS(_ servers: [String]?, completion: @escaping (Error?) -> Void) {
         let list = (servers ?? []).isEmpty ? "Empty" : servers!.joined(separator: " ")
-        let script = settings.isLinux ? LinuxGuest.dnsScript(servers)
+        let script = settings.usesGenericPlatform ? LinuxGuest.dnsScript(servers, os: settings.os)
             : "networksetup -listallnetworkservices | tail -n +2 | sed 's/^\\*//' | "
             + "while IFS= read -r s; do networksetup -setdnsservers \"$s\" \(list); done"
         runInGuest(["/bin/sh", "-c", script]) { result in
@@ -470,9 +470,21 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
         shares = next
     }
 
-    func connectToAgent(completion: @escaping (Result<VZVirtioSocketConnection, Error>) -> Void) {
+    func connectToAgent(completion: @escaping (Result<AgentLink, Error>) -> Void) {
         guard vm.state == .running else {
             return completion(.failure(MacVMError("guest is not running (\(stateName))")))
+        }
+        // FreeBSD has no stock vsock: its agent listens on TCP on the private
+        // network and accepts only the host (see src/guest-agent/freebsd).
+        if settings.os == "freebsd" {
+            guard let ip = guestIP else {
+                return completion(.failure(MacVMError("the guest has no address yet")))
+            }
+            DispatchQueue.global().async {
+                let result = AgentLink.connectTCP(host: ip, port: UInt16(guestAgentPort), timeout: 5)
+                DispatchQueue.main.async { completion(result) }
+            }
+            return
         }
         guard let device = vm.socketDevices.first as? VZVirtioSocketDevice else {
             return completion(.failure(MacVMError("no vsock device")))
@@ -481,7 +493,7 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
             DispatchQueue.main.async {
                 switch result {
                 case .success(let connection):
-                    completion(.success(connection))
+                    completion(.success(AgentLink(vsock: connection)))
                 case .failure(let error):
                     completion(.failure(MacVMError("guest agent not reachable (\(error.localizedDescription)); "
                         + "install it in the guest: sudo \"\(SharedFolder(name: SharedFolder.toolsShareName, url: self.bundle.guestToolsURL, readOnly: true).guestPath)/install-agent.sh\"")))

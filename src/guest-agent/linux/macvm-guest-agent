@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# macvm-guest-agent for Linux guests.
+# macvm-guest-agent for Linux and FreeBSD guests.
 #
 # Runs as root (systemd unit macvm-guest-agent.service, installed by the
 # cloud-init seed macvm writes when it imports a Linux image) and serves the
@@ -13,7 +13,10 @@
 # JSONEncoder writes Data.  Only the Python 3 standard library is used:
 # every cloud image that runs cloud-init has it.
 #
-#   macvm-guest-agent                 listen on vsock (in the guest)
+#   macvm-guest-agent                 listen on vsock (Linux guests)
+#   macvm-guest-agent --tcp PORT      listen on TCP and accept only the host, i.e.
+#                                     the default gateway of macvm's private
+#                                     network (FreeBSD guests: no stock vsock)
 #   macvm-guest-agent --unix PATH     listen on a Unix socket (tests)
 
 import base64
@@ -33,6 +36,24 @@ AGENT_VERSION = "5"
 WIRE_VERSION = 1
 PORT = 7219
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def default_gateway():
+    """IPv4 default gateway (the host on macvm's private network), or None."""
+    try:
+        if os.path.exists("/proc/net/route"):
+            with open("/proc/net/route") as f:
+                for line in f.readlines()[1:]:
+                    p = line.split()
+                    if p[1] == "00000000":
+                        return socket.inet_ntoa(int(p[2], 16).to_bytes(4, "little"))
+        out = subprocess.run(["/sbin/route", "-n", "get", "default"], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            if line.strip().startswith("gateway:"):
+                return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return None
 MAX_LINE = 64 << 20
 
 
@@ -116,7 +137,10 @@ def run_exec(req, ch):
         except KeyError:
             raise ValueError("no such guest user %s" % user)
         # As that user, with a login environment (HOME, USER, groups).
-        argv = ["/usr/sbin/runuser", "-u", user, "--", "/usr/bin/env", "PATH=" + DEFAULT_PATH] + argv
+        if os.path.exists("/usr/sbin/runuser"):
+            argv = ["/usr/sbin/runuser", "-u", user, "--", "/usr/bin/env", "PATH=" + DEFAULT_PATH] + argv
+        else:   # FreeBSD: su runs a shell; hand it the command as positional arguments
+            argv = ["/usr/bin/su", "-m", user, "-c", 'exec /usr/bin/env PATH="$0" "$@"', DEFAULT_PATH] + argv
         env["HOME"] = pw.pw_dir
         env["USER"] = user
         env["LOGNAME"] = user
@@ -230,6 +254,24 @@ def handle(conn):
 
 
 def main():
+    allowed = None
+    if len(sys.argv) == 3 and sys.argv[1] == "--tcp":
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", int(sys.argv[2])))
+        log("%s listening on TCP port %s (host only)" % (AGENT_VERSION, sys.argv[2]))
+        srv.listen(16)
+        while True:
+            try:
+                conn, peer = srv.accept()
+            except InterruptedError:
+                continue
+            allowed = default_gateway()   # re-read: the address may change with DHCP
+            if allowed is None or peer[0] != allowed:
+                log("refused connection from %s (only the host %s may connect)" % (peer[0], allowed))
+                conn.close()
+                continue
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
     if len(sys.argv) == 3 and sys.argv[1] == "--unix":
         path = sys.argv[2]
         try:
