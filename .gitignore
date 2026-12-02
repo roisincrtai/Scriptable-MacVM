@@ -1,4 +1,4 @@
-# Build products go to ./build (or the superproject's build/macvm); see build.sh.
+# Build products go to ./build (or the superproject's build/macvm); see src/scripts/build.sh.
 build/
 .build/
 .swiftpm/

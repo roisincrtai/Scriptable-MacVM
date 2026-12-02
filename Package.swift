@@ -9,12 +9,12 @@
 //                       executes commands sent over virtio-vsock.
 //   MacVMWire           framing + message types shared by the two.
 //   MacVMYAML           self-contained YAML 1.2 parser / emitter / Codable
-//                       (vm.yaml); tested by tests/MacVMYAMLTests.
+//                       (vm.yaml); tested by src/tests/MacVMYAMLTests.
 //   MacVMBlockCache     RAM + spill-file block cache of disposable clones;
-//                       tested by tests/MacVMBlockCacheTests.
+//                       tested by src/tests/MacVMBlockCacheTests.
 //
 // Self-contained: no dependencies outside the macOS SDK.  Build with
-// ./build.sh, which assembles and signs MacVM.app (swift build alone
+// src/scripts/build.sh, which assembles and signs MacVM.app (swift build alone
 // produces a binary without the virtualization entitlement).
 
 import PackageDescription
@@ -34,7 +34,7 @@ let package = Package(
         .testTarget(
             name: "MacVMYAMLTests",
             dependencies: ["MacVMYAML"],
-            path: "tests/MacVMYAMLTests"
+            path: "src/tests/MacVMYAMLTests"
         ),
         .target(
             name: "MacVMBlockCache",
@@ -43,12 +43,15 @@ let package = Package(
         .testTarget(
             name: "MacVMBlockCacheTests",
             dependencies: ["MacVMBlockCache"],
-            path: "tests/MacVMBlockCacheTests"
+            path: "src/tests/MacVMBlockCacheTests"
         ),
         .executableTarget(
             name: "macvm",
             dependencies: ["MacVMWire", "MacVMYAML", "MacVMBlockCache"],
             path: "src",
+            // The rest of src/ belongs to other targets or to build.sh.
+            exclude: ["app", "blockcache", "guest-agent", "scripts", "share",
+                      "tests", "wire", "yaml"],
             sources: ["ui", "cli", "core"],
             linkerSettings: [
                 .linkedFramework("Virtualization"),

@@ -1,28 +1,29 @@
 #!/bin/bash
 # Builds Scriptable MacVM.app — the SwiftUI app and the CLI are one binary.
 #
-#   ./build.sh            release build
-#   ./build.sh debug      debug build
+#   src/scripts/build.sh          release build
+#   src/scripts/build.sh debug    debug build
 #
 # Nothing is built next to the sources.  Every build product goes into one
 # output directory:
 #
 #   MACVM_BUILD_DIR, if set;
 #   otherwise <superproject>/build/macvm when this checkout is a git submodule;
-#   otherwise ./build (ignored by git).
+#   otherwise <checkout>/build (ignored by git).
 #
 #   <out>/swiftpm/      SwiftPM scratch (objects, intermediate binaries)
 #   <out>/Scriptable MacVM.app  the app; the CLI is its Contents/MacOS/MacVM
 #   <out>/bin/macvm     symlink to that binary, for scripts
 #
-# MACVM_ICON=path/to/icon.svg selects the app icon (default: share/icon icon 2).
+# MACVM_ICON=path/to/icon.svg selects the app icon (default: src/share/icon icon 2).
 #
 # Use this script rather than plain `swift build`, which would create
-# .build here and produce a binary without the virtualization entitlement.
+# .build in the checkout and produce a binary without the virtualization entitlement.
 # Signing is ad-hoc ("-"): com.apple.security.virtualization is unrestricted,
 # so no developer account is involved.
 set -euo pipefail
-SRC="$(cd "$(dirname "$0")" && pwd)"
+# The checkout root is two levels above this script (src/scripts/).
+SRC="$(cd "$(dirname "$0")/../.." && pwd)"
 if [ -n "${MACVM_BUILD_DIR:-}" ]; then
     OUT="$MACVM_BUILD_DIR"
 else
@@ -39,10 +40,10 @@ BIN="$(swift build --package-path "$SRC" --scratch-path "$SCRATCH" -c "$CONFIG" 
 APP="$OUT/Scriptable MacVM.app"
 /bin/rm -rf "$APP" "$OUT/MacVM.app"     # (the bundle's former name)
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$SRC/Info.plist" "$APP/Contents/Info.plist"
-# App icon: icon 2 by default (see share/icon/README.md); MACVM_ICON picks another SVG.
-ICON_SVG="${MACVM_ICON:-$SRC/share/icon/macvm-icon-02-window-in-window.svg}"
-"$SRC/share/icon/make-icns.sh" "$ICON_SVG" "$APP/Contents/Resources/AppIcon.icns"
+cp "$SRC/src/app/Info.plist" "$APP/Contents/Info.plist"
+# App icon: icon 2 by default (see src/share/icon/README.md); MACVM_ICON picks another SVG.
+ICON_SVG="${MACVM_ICON:-$SRC/src/share/icon/macvm-icon-02-window-in-window.svg}"
+"$SRC/src/share/icon/make-icns.sh" "$ICON_SVG" "$APP/Contents/Resources/AppIcon.icns"
 cp "$BIN/macvm" "$APP/Contents/MacOS/MacVM"
 # The guest agent is copied into each guest through the read-only
 # macvm-tools share; it ships next to the main binary.
@@ -63,7 +64,7 @@ cp -L "$SRC/src/guest-agent/freebsd/macvm-guest-agent" "$SRC/src/guest-agent/fre
 # macOS asks again for privacy grants such as Documents access.)
 SIGN=${MACVM_SIGN_IDENTITY:--}
 codesign --force --sign "$SIGN" "$APP/Contents/MacOS/macvm-guest-agent"
-codesign --force --sign "$SIGN" --entitlements "$SRC/macvm.entitlements" "$APP"
+codesign --force --sign "$SIGN" --entitlements "$SRC/src/app/macvm.entitlements" "$APP"
 codesign --verify --strict "$APP"
 
 mkdir -p "$OUT/bin"

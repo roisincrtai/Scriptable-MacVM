@@ -26,7 +26,7 @@ enum GuestTools {
                 try copyFileData(agent, to: agentDest)
                 chmod(agentDest.path, 0o755)
             } else {
-                log("warning: \(agentBinaryName) not found next to macvm; build with ./build.sh")
+                log("warning: \(agentBinaryName) not found next to macvm; build with src/scripts/build.sh")
             }
         } catch {
             log("warning: could not prepare guest tools: \(error)")
@@ -92,7 +92,7 @@ enum GuestTools {
     SRC="$(cd "$(dirname "$0")" && pwd)/\(agentBinaryName)"
     DST=/usr/local/libexec/\(agentBinaryName)
     PLIST=/Library/LaunchDaemons/\(agentLabel).plist
-    [[ -x "$SRC" ]] || { echo "missing $SRC — rebuild MacVM with ./build.sh" >&2; exit 1; }
+    [[ -x "$SRC" ]] || { echo "missing $SRC — rebuild MacVM with src/scripts/build.sh" >&2; exit 1; }
 
     mkdir -p /usr/local/libexec
     cp -f "$SRC" "$DST"

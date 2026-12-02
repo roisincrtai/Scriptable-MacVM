@@ -4,11 +4,11 @@ Twenty original vector icon designs for MacVM (1024×1024 SVG, macOS
 squircle grid: 824×824 shape at 100,100, corner radius 185).
 
 The app icon is **`macvm-icon-02-window-in-window.svg`** by default.
-`build.sh` renders it into `MacVM.app/Contents/Resources/AppIcon.icns` with
+`src/scripts/build.sh` renders it into `MacVM.app/Contents/Resources/AppIcon.icns` with
 `make-icns.sh` (macOS's own `sips` + `iconutil`). Use another design with:
 
 ```bash
-MACVM_ICON=share/icon/macvm-icon-14-window-grid.svg ./build.sh
+MACVM_ICON=src/share/icon/macvm-icon-14-window-grid.svg src/scripts/build.sh
 ```
 
 | # | File |

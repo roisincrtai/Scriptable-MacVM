@@ -22,7 +22,7 @@ Guests: macOS on ARM64. Linux and Windows ARM64 guests are planned.
 ## Build
 
 ```bash
-./build.sh            # release; ./build.sh debug
+src/scripts/build.sh          # release; src/scripts/build.sh debug
 ```
 
 Needs Xcode's Swift toolchain and nothing else. Nothing is built next to the
@@ -30,7 +30,7 @@ sources; every product goes into one output directory:
 
 * `MACVM_BUILD_DIR`, if set;
 * otherwise `<superproject>/build/macvm` when this checkout is a git submodule;
-* otherwise `./build` (ignored by git).
+* otherwise `build/` in the checkout (ignored by git).
 
 | Path | What |
 |---|---|
@@ -39,7 +39,7 @@ sources; every product goes into one output directory:
 | `<out>/swiftpm/` | SwiftPM scratch |
 
 Signing is ad-hoc; the virtualization entitlement needs no developer account.
-The app icon is one of the designs in `share/icon/` (`MACVM_ICON=…svg` picks
+The app icon is one of the designs in `src/share/icon/` (`MACVM_ICON=…svg` picks
 another).
 
 ## A VM is a folder
@@ -336,26 +336,26 @@ All three speak newline-delimited JSON, one request per connection
 ## Tests
 
 ```bash
-swift test --scratch-path build/swiftpm          # YAML library, disposable clones' block cache
+swift test --scratch-path <out>/swiftpm          # YAML library, disposable clones' block cache
 $M debug qcow2 selftest /tmp/q --rounds 600      # random I/O and snapshots against a shadow copy
 $M debug qcow2 check FILE
-MACVM=$M BASE=dev SNAP=clean tests/product/macvm-tests.sh [--offline]
-MACVM=$M BASE=lin-copy SNAP=clean [RO_BASE=lin] tests/product/disposable-tests.sh   # app running
-MACVM=$M DBASE=lin LBASE=lin-copy SNAP=clean tests/product/extra-disks.sh            # app running
+MACVM=$M BASE=dev SNAP=clean src/tests/product/macvm-tests.sh [--offline]
+MACVM=$M BASE=lin-copy SNAP=clean [RO_BASE=lin] src/tests/product/disposable-tests.sh   # app running
+MACVM=$M DBASE=lin LBASE=lin-copy SNAP=clean src/tests/product/extra-disks.sh            # app running
 ```
 
-`tests/product/macvm-tests.sh` tests the product through the CLI: linked
+`src/tests/product/macvm-tests.sh` tests the product through the CLI: linked
 clones (and clones of clones), rename, delete rules, snapshot rename and
 delete, network settings, reservations and the global mode, guest accounts;
 and, booting linked clones of `BASE`: DHCP, NAT and computer name, two VMs on
 the private network, pause/resume and suspend/resume timing, live snapshots,
 concurrent writes into the shared image, and the image check afterwards.
 Both product scripts below drive the running app (`macvm start/stop`).
-`tests/product/extra-disks.sh` runs disposable and linked clones with file
+`src/tests/product/extra-disks.sh` runs disposable and linked clones with file
 and RAM disks: guest order and serials, data patterns, a guest reboot, what
 is kept or emptied at stop, deletion of image files (stop, power-off,
 `disk remove`, VM delete), the RAM-disk limit, refusals and share parsing.
-`tests/product/disposable-tests.sh` checks that disposable clones exist only
+`src/tests/product/disposable-tests.sh` checks that disposable clones exist only
 in memory (no file at creation; gone, with nothing left, after a stop or a
 power-off; gone and `lazy_cache` deleted when the app quits; crash leftovers
 removed at launch; the CLI refuses to make one without the app), that the

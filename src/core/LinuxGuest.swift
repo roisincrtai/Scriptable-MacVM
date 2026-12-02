@@ -90,7 +90,7 @@ enum LinuxGuest {
     static func writeSeed(bundle: VMBundle, settings: VMSettings, hostname: String) throws {
         guard let account = settings.guestAccount else { throw MacVMError("\(bundle.name) has no guest account") }
         guard let agent = GuestTools.locateAgent(os: settings.os ?? "linux") else {
-            throw MacVMError("the \(settings.os ?? "linux") guest agent is not in this build; build macvm with ./build.sh")
+            throw MacVMError("the \(settings.os ?? "linux") guest agent is not in this build; build macvm with src/scripts/build.sh")
         }
         if settings.isFreeBSD {
             try writeFreeBSDSeed(bundle: bundle, account: account, agent: agent, hostname: hostname)

@@ -226,7 +226,7 @@ enum CLI {
         let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
         let appURL = exe.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         guard appURL.pathExtension == "app" else {
-            throw MacVMError("cannot find Scriptable MacVM.app next to \(exe.path); build it with build.sh")
+            throw MacVMError("cannot find Scriptable MacVM.app next to \(exe.path); build it with src/scripts/build.sh")
         }
         log("launching \(appURL.lastPathComponent)…")
         let config = NSWorkspace.OpenConfiguration()

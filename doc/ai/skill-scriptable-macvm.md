@@ -16,7 +16,7 @@ Everything below is a `macvm` command. Get the authoritative syntax with
 
 ## 1. Setup
 
-- Build: `./build.sh` in the macvm checkout (or the project's `run_build.sh`).
+- Build: `src/scripts/build.sh` in the macvm checkout (or the project's `run_build.sh`).
   It produces `Scriptable MacVM.app` and the CLI symlink `bin/macvm` in the
   build folder. Use the CLI by its full path, e.g. `M=build/macvm/bin/macvm`.
 - The app owns running VMs. Most commands talk to it; it is launched if needed.
@@ -300,7 +300,7 @@ guest cannot start programs; `$M console VM` shows the serial log.
 ## 9. Testing macvm itself
 
 ```bash
-MACVM=$M BASE=base SNAP=clean tests/product/macvm-tests.sh [--offline]
+MACVM=$M BASE=base SNAP=clean src/tests/product/macvm-tests.sh [--offline]
 $M debug qcow2 selftest /tmp/q --rounds 600 --seed 1
 ```
 
