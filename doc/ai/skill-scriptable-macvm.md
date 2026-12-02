@@ -307,7 +307,8 @@ yourself when done: macvm never does.
 ### A guest that stopped responding
 
 `$M stackshot VM -o hang.kcdata` and `$M ioreg VM CLASS` work even when the
-guest cannot start programs; `$M console VM` shows the serial log.
+guest cannot start programs; `$M console VM` shows the serial log
+(`~/Documents/macvm/logs/VM/console.log`; the app's own log is `logs/app.log`).
 
 ## 8. Rules
 

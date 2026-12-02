@@ -12,7 +12,13 @@ func socketPath(for preferred: URL) -> String {
         hash ^= UInt64(byte)
         hash = hash &* 0x100000001b3
     }
-    return "/tmp/macvm-\(getuid())-\(String(hash, radix: 16)).sock"
+    let name = "macvm-\(getuid())-\(String(hash, radix: 16)).sock"
+    let run = Library.runDirectory.appendingPathComponent(name).path
+    if run.utf8.count < 100 {
+        try? FileManager.default.createDirectory(at: Library.runDirectory, withIntermediateDirectories: true)
+        return run
+    }
+    return "/tmp/" + name
 }
 
 private func makeAddress(_ path: String) throws -> sockaddr_un {

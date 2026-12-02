@@ -1180,7 +1180,10 @@ enum CLI {
         let follow = p.flag("--follow")
         let previous = p.flag("--previous")
         try p.finish()
-        let url = bundle.url.appendingPathComponent(previous ? "console.log.1" : "console.log")
+        var url = previous ? URL(fileURLWithPath: bundle.consoleLogURL.path + ".1") : bundle.consoleLogURL
+        if !FileManager.default.fileExists(atPath: url.path) {
+            url = bundle.url.appendingPathComponent(url.lastPathComponent)      // written by an earlier version
+        }
         guard let handle = try? FileHandle(forReadingFrom: url) else {
             throw MacVMError("no \(url.lastPathComponent) yet for \(bundle.name)")
         }

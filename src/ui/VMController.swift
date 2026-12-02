@@ -86,6 +86,7 @@ final class VMController: NSObject, ObservableObject, Identifiable {
 
     func note(_ text: String, error: Bool = false) {
         activity.append(ActivityEntry(text: text, isError: error))
+        if !bundle.isDisposableClone { LogFiles.appendLine((error ? "ERROR " : "") + text, to: bundle.activityLogURL) }
         if activity.count > 300 { activity.removeFirst(activity.count - 300) }
         if error { lastError = text }
     }

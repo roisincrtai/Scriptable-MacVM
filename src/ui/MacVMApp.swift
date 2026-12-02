@@ -46,6 +46,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // bring the app forward over what the person is doing.
             exit(0)
         }
+        LogFiles.setProcessLog(Library.logsDirectory.appendingPathComponent("app.log"))
+        Library.cleanTmp()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

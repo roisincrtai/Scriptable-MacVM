@@ -26,6 +26,7 @@ final class CLIRunner: NSObject {
     }
 
     func run() -> Never {
+        LogFiles.setProcessLog(Library.logsDirectory.appendingPathComponent("run.log"))
         DispatchQueue.main.async { self.boot() }
         if options.headless {
             dispatchMain()

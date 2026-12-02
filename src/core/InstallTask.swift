@@ -225,6 +225,7 @@ final class InstallTask {
         download = nil
         disks?.close()
         disks = nil
+        ConsoleRelay.finish(for: bundle)
         lock = nil
         phase = final
     }

@@ -80,6 +80,9 @@ enum VMOps {
                 try DisposableRegistry.shared.rename(bundle.name, to: newName)
             } else {
                 try FileManager.default.moveItem(at: bundle.url, to: bundle.libraryRoot.appendingPathComponent(newName, isDirectory: true))
+                // Its logs follow.
+                let logs = Library.logsDirectory
+                try? FileManager.default.moveItem(at: logs.appendingPathComponent(bundle.name), to: logs.appendingPathComponent(newName))
             }
         }
         var seen = Set<String>()
@@ -328,6 +331,7 @@ enum VMOps {
             }
             return s.linked != nil
         }
+        try? FileManager.default.removeItem(at: bundle.logsURL)
         if linked {
             try FileManager.default.removeItem(at: bundle.url)
         } else {

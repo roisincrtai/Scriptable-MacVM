@@ -2,15 +2,20 @@ import Foundation
 
 /// macvm's own resumable HTTP downloader.
 ///
-/// Streams the body straight to `<destination>.download` (visible next to
-/// the final file, e.g. in ~/Downloads), resumes an interrupted download
+/// Streams the body straight to `<library>/tmp/macvm/downloads/NAME.download`,
+/// resumes an interrupted download
 /// with an HTTP Range request, verifies the final size against the server's
 /// length, then renames the file into place.  Callbacks arrive on the main
 /// queue.
 final class Downloader: NSObject, URLSessionDataDelegate {
     let source: URL
     let destination: URL
-    var partialURL: URL { destination.appendingPathExtension("download") }
+    /// In progress in <library>/tmp/macvm/downloads (resumable), then moved into place.
+    var partialURL: URL {
+        let dir = Library.tmpDirectory.appendingPathComponent("downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent(destination.lastPathComponent + ".download")
+    }
 
     /// (bytes on disk, total bytes or -1 when unknown)
     var onProgress: ((Int64, Int64) -> Void)?

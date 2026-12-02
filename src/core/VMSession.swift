@@ -399,6 +399,7 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
         server = nil
         disks?.close()
         disks = nil
+        ConsoleRelay.finish(for: bundle)
         lock = nil          // other processes may use the bundle now
         // A disposable clone is gone with its run.
         if bundle.isDisposableClone {

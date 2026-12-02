@@ -60,9 +60,9 @@ VM runs; the build replaces the app bundle), build, then `macvm app open`.
 | `vms/<name>/` | the VM folders |
 | `config/` | `network.yaml` (private network, port forwards), `cache.yaml` (disposable clones' RAM) |
 | `lazy_cache/` | what running disposable clones need on disk; emptied when the app quits and at launch |
-| `logs/` | log files |
+| `logs/` | `app.log`, `run.log` (`macvm run`), and per VM `logs/<name>/console.log` (serial console; earlier boots `.1`, `.2`) and `activity.log`; every file capped at 10 MB, three generations kept |
 | `run/` | the app's control socket and other runtime files |
-| `tmp/` | transient files; macvm's own are under `tmp/macvm/` |
+| `tmp/` | transient files; macvm's own are under `tmp/macvm/` (downloads in progress, scratch), cleared when the app launches except downloads in progress; the rest of `tmp/` is never touched |
 
 A library of the older layout (VM folders and `network.yaml` at the top) is
 moved into this one the first time macvm runs: folders are renamed in
@@ -80,7 +80,6 @@ reported, and nothing moves while a VM is in use.
 | `nvram.bin` | NVRAM, written by the framework |
 | `snapshots/<snap>/` | NVRAM copy, plus the saved machine state for live snapshots |
 | `guest-tools/` | regenerated each boot; shared read-only with the guest as `macvm-tools` |
-| `console.log` | serial console capture |
 | `.lock`, `control.sock`, `nbd.sock` | runtime only |
 
 A linked clone's folder holds only `vm.yaml` (with a `linked:` entry naming
@@ -98,7 +97,7 @@ file disks; removed when it stops), spill files (deleted as soon as they
 are created) and the RAM pools' ledgers. The app deletes the whole folder
 when it quits and, in case it crashed, when it launches.
 
-macOS restore images download to `~/Downloads`, resumably, and are reused.
+macOS restore images download to `~/Downloads` (in progress in `tmp/macvm/downloads`, resumably) and are reused.
 
 ## Using it
 

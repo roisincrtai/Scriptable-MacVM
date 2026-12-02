@@ -99,7 +99,7 @@ enum LinuxGuest {
         let agentScript = try Data(contentsOf: agent.script).base64EncodedString()
         let agentUnit = try String(contentsOf: agent.unit, encoding: .utf8)
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("macvm-seed-\(UUID().uuidString)")
+        let dir = Library.tmpDirectory.appendingPathComponent("seed-\(UUID().uuidString)")
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: dir) }
 
@@ -218,7 +218,7 @@ enum LinuxGuest {
     /// Writes <vm>/cidata.iso (ISO 9660, label "cidata") holding `files`.
     static func writeSeedImage(bundle: VMBundle, files: [String: String]) throws {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent("macvm-seed-\(UUID().uuidString)")
+        let dir = Library.tmpDirectory.appendingPathComponent("seed-\(UUID().uuidString)")
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: dir) }
         for (name, text) in files { try text.write(to: dir.appendingPathComponent(name), atomically: true, encoding: .utf8) }

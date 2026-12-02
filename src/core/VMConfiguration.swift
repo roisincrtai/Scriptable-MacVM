@@ -144,8 +144,8 @@ func makeConfiguration(bundle: VMBundle,
         config.directorySharingDevices = [fs]
     }
 
-    // Serial console captured to <vm>/console.log for kernel / boot debugging.
-    if let handle = consoleLogHandle(bundle) {
+    // Serial console captured to <library>/logs/<vm>/console.log for kernel / boot debugging.
+    if let handle = ConsoleRelay.start(for: bundle) {
         let port = VZVirtioConsoleDeviceSerialPortConfiguration()
         port.attachment = VZFileHandleSerialPortAttachment(fileHandleForReading: nil, fileHandleForWriting: handle)
         config.serialPorts = [port]
@@ -161,18 +161,6 @@ func makeConfiguration(bundle: VMBundle,
     return config
 }
 
-/// Appends to <vm>/console.log, keeping the previous boot as console.log.1.
-private func consoleLogHandle(_ bundle: VMBundle) -> FileHandle? {
-    let fm = FileManager.default
-    let log = bundle.url.appendingPathComponent("console.log")
-    let previous = bundle.url.appendingPathComponent("console.log.1")
-    if fm.fileExists(atPath: log.path) {
-        try? fm.removeItem(at: previous)
-        try? fm.moveItem(at: log, to: previous)
-    }
-    guard fm.createFile(atPath: log.path, contents: nil) else { return nil }
-    return try? FileHandle(forWritingTo: log)
-}
 
 
 /// The global mode (network.yaml): every VM on the private NAT network, or

@@ -413,6 +413,7 @@ func formatBytes(_ bytes: UInt64) -> String {
 
 func log(_ message: String) {
     writeStderr("macvm: " + message + "\n")
+    if let url = LogFiles.processLog { LogFiles.appendLine(message, to: url) }
 }
 
 /// Writes to a standard stream without ever taking the process down.
