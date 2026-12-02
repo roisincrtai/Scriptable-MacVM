@@ -223,7 +223,7 @@ struct VMDetailView: View {
     }
 
     private func start(recovery: Bool, snapshot: String? = nil) {
-        controller.start(recovery: recovery, resumingSnapshot: snapshot)
+        controller.start(recovery: recovery, resumingSnapshot: snapshot, activate: true)
     }
 
     // MARK: Install

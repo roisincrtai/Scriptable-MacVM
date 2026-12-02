@@ -154,8 +154,8 @@ final class AppServer {
         case .stop:
             ok(c.stop(force: r.force ?? false))
         case .show:
-            NSApp.activate(ignoringOtherApps: true)
-            if c.isRunningHere { c.showDisplay(activate: true) }
+            // Automation: open the display without taking the person's focus.
+            if c.isRunningHere { c.showDisplay(activate: false) }
             ok("showing \(name)")
         case .snapshotSave:
             guard let snap = r.snapshot else { return fail(MacVMError("missing snapshot name")) }

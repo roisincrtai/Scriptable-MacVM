@@ -185,14 +185,21 @@ final class GuestDisplayWindow: NSObject, NSWindowDelegate {
         window.center()
     }
 
-    /// Shows the window.  Automation-started windows come to the front
-    /// without taking keyboard focus from the app the person is using.
+    /// Shows the window.  `activate` only for a direct action of the person
+    /// in the app (a click on Start or Show Window): the app comes forward
+    /// with the window as key.  Anything else (CLI, automation, a VM that
+    /// starts by itself) never takes focus and never covers the windows of
+    /// the app the person is using: with the app in the background the
+    /// window goes behind everything; with the app in front it joins the
+    /// app's windows without becoming key.
     func show(activate: Bool) {
         if activate {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+        } else if NSApp.isActive {
+            window.orderFront(nil)
         } else {
-            window.orderFrontRegardless()
+            window.orderBack(nil)
         }
     }
 

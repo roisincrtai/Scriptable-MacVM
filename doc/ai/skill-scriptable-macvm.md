@@ -49,6 +49,8 @@ Everything below is a `macvm` command. Get the authoritative syntax with
   stopped): a raw image file macvm does not own and never deletes. Works for
   disposable clones too (recorded in the app's memory), so one set of image
   files can go from one guest to the next: see section 7.
+- **Focus:** VMs started from the CLI open their windows behind the person's
+  current app and never take focus; screenshots and OCR still work.
 - **A clone is a separate machine:** new machine identifier (serial number,
   platform UUID), new MAC, its own private IP, its own computer name.
 - **A clone boots afresh** (the base's live memory state belongs to the base's

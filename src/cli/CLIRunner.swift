@@ -131,7 +131,7 @@ final class CLIRunner: NSObject {
         }
         session.displayView = window.view
         window.setDebug(session.debugMode, humanControl: session.humanControl, name: bundle.name)
-        window.show(activate: !options.debug)
+        window.show(activate: false)        // started from a shell: never take focus
         display = window
     }
 }

@@ -206,8 +206,10 @@ final class VMController: NSObject, ObservableObject, Identifiable {
 
     /// - Parameter debug: start in debug mode (automation in control: the
     ///   display and controls are view-only).  The CLI starts VMs this way.
+    /// - Parameter activate: a direct click in the app: its display comes
+    ///   forward with focus.  Automation never takes the person's focus.
     func start(recovery: Bool = false, resumingSnapshot: String? = nil, debug: Bool = false,
-               completion: ((Error?) -> Void)? = nil) {
+               activate: Bool = false, completion: ((Error?) -> Void)? = nil) {
         guard session == nil else {
             completion?(MacVMError("\(name) is already running"))
             return
@@ -217,7 +219,7 @@ final class VMController: NSObject, ObservableObject, Identifiable {
             let session = try VMSession(bundle: bundle, restoringSnapshot: resumingSnapshot)
             session.onStateChange = { [weak self] in self?.reload() }
             session.onActivity = { [weak self] text, isError in self?.note(text, error: isError) }
-            session.requestDisplay = { [weak self] in self?.showDisplay() }
+            session.requestDisplay = { [weak self] in self?.showDisplay(activate: false) }
             session.disks?.onError = { [weak self] message in
                 DispatchQueue.main.async { self?.note(message, error: true) }
             }
@@ -236,7 +238,7 @@ final class VMController: NSObject, ObservableObject, Identifiable {
             }
             session.debugMode = debug
             self.session = session
-            showDisplay(activate: !debug)
+            showDisplay(activate: activate)
             let done: (Error?) -> Void = { [weak self] error in
                 guard let self else { return }
                 if let error {
@@ -384,8 +386,9 @@ final class VMController: NSObject, ObservableObject, Identifiable {
 
     // MARK: Display windows (AppKit, so automation can open them any time)
 
-    /// Shows the running guest.  `activate: false` brings the window to the
-    /// front without taking keyboard focus (automation-started VMs).
+    /// Shows the running guest.  `activate: true` (the default) is for a
+    /// direct click in the app; automation passes false so the window opens
+    /// without focus, behind the app the person is using.
     func showDisplay(activate: Bool = true) {
         guard let session else { return }
         if let display {

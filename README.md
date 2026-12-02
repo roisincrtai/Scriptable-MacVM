@@ -324,6 +324,15 @@ keyboard, mouse and controls without ending debug mode: automation keeps
 running alongside. "Release Control" hands it back and the guest is view-only
 again; `macvm debug-mode NAME on` also takes control back.
 
+### Focus
+
+Windows opened by automation (`macvm start`, `show`, `app open`, a VM that
+starts by itself, an installer) never take the keyboard focus and never come
+in front of the app the person is using: with Scriptable MacVM in the
+background they open behind other windows (screenshots and OCR still work).
+Only a click in the app itself (Start, Show Window, the Dock) brings it
+forward.
+
 ### Inspecting a guest that has stopped responding
 
 These work from outside or from inside the agent's own process, so they do
@@ -392,6 +401,7 @@ $M debug qcow2 check FILE
 MACVM=$M BASE=dev SNAP=clean src/tests/product/macvm-tests.sh [--offline]
 MACVM=$M BASE=lin-copy SNAP=clean [RO_BASE=lin] src/tests/product/disposable-tests.sh   # app running
 MACVM=$M DBASE=lin LBASE=lin-copy SNAP=clean src/tests/product/extra-disks.sh            # app running
+MACVM=$M BASE=lin SNAP=clean src/tests/product/focus-tests.sh
 ```
 
 `src/tests/product/macvm-tests.sh` tests the product through the CLI: linked
@@ -414,3 +424,7 @@ power-off; gone and `lazy_cache` deleted when the app quits; crash leftovers
 removed at launch; the CLI refuses to make one without the app), that the
 base stays byte-identical, the snapshot/base protections, spill and RAM
 accounting with several clones, and a guest reboot.
+
+`src/tests/product/focus-tests.sh` checks that `app open`, `start`, `show`
+and screenshots leave the frontmost app in front, with no macvm window above
+it.

@@ -141,7 +141,7 @@ private struct VMTreeNode: View {
             .tag(controller.id)
             .contextMenu {
                 if controller.canStart {
-                    Button("Start") { controller.start() }
+                    Button("Start") { controller.start(activate: true) }
                 } else if controller.isRunningHere {
                     Button("Show Window") { controller.showDisplay() }
                     Button("Shut Down") { controller.stop() }

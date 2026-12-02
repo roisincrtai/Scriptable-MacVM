@@ -67,7 +67,7 @@ struct SnapshotDetailView: View {
                 Section("On \(controller.name)") {
                     HStack {
                         if meta.live {
-                            Button("Resume \(controller.name) Here") { controller.start(resumingSnapshot: meta.name) }
+                            Button("Resume \(controller.name) Here") { controller.start(resumingSnapshot: meta.name, activate: true) }
                                 .disabled(!controller.canStart)
                                 .help("Restore this snapshot's disks and memory into \(controller.name) and continue from that moment")
                         }

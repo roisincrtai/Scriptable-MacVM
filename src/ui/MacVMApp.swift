@@ -36,21 +36,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // A single instance: if MacVM already runs (from any copy of the
-        // app), bring it forward and quit this one.
+        // app), quit this one.
         let me = ProcessInfo.processInfo.processIdentifier
         let ids = [Bundle.main.bundleIdentifier ?? "com.cetuslab.macvm"]
-        if let other = NSWorkspace.shared.runningApplications.first(where: {
+        if NSWorkspace.shared.runningApplications.contains(where: {
             $0.processIdentifier != me && ids.contains($0.bundleIdentifier ?? "") && !$0.isTerminated
         }) {
-            other.activate()
+            // No activation: a second copy started by a script must not
+            // bring the app forward over what the person is doing.
             exit(0)
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Also needed when the binary is started from a terminal.
+        // Also needed when the binary is started from a terminal.  No
+        // activation here: a launch by the person (Finder, Dock) is brought
+        // forward by the system; a launch by the CLI (`macvm app open`,
+        // `macvm start`) asks it not to, and stays in the background.
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
         // The library (and with it the control socket the CLI talks to)
         // starts now, not when its window first appears: a launch in the
         // background (`macvm app open`) shows no window.
