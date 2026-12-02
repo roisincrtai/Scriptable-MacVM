@@ -1,7 +1,7 @@
 #!/bin/bash
 # Renders an icon SVG into a macOS .icns with built-in tools only
 # (sips rasterises SVG; iconutil packs the iconset).
-#   src/share/icon/make-icns.sh ICON.svg OUT.icns
+#   share/icons/make-icns.sh ICON.svg OUT.icns
 set -euo pipefail
 SVG="$1"
 OUT="$2"

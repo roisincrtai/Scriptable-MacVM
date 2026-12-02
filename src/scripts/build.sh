@@ -15,7 +15,7 @@
 #   <out>/Scriptable MacVM.app  the app; the CLI is its Contents/MacOS/MacVM
 #   <out>/bin/macvm     symlink to that binary, for scripts
 #
-# MACVM_ICON=path/to/icon.svg selects the app icon (default: src/share/icon icon 2).
+# MACVM_ICON=path/to/icon.svg selects the app icon (default: share/icons icon 2).
 #
 # Use this script rather than plain `swift build`, which would create
 # .build in the checkout and produce a binary without the virtualization entitlement.
@@ -41,9 +41,11 @@ APP="$OUT/Scriptable MacVM.app"
 /bin/rm -rf "$APP" "$OUT/MacVM.app"     # (the bundle's former name)
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$SRC/src/app/Info.plist" "$APP/Contents/Info.plist"
-# App icon: icon 2 by default (see src/share/icon/README.md); MACVM_ICON picks another SVG.
-ICON_SVG="${MACVM_ICON:-$SRC/src/share/icon/macvm-icon-02-window-in-window.svg}"
-"$SRC/src/share/icon/make-icns.sh" "$ICON_SVG" "$APP/Contents/Resources/AppIcon.icns"
+# App icon: icon 2 by default (see share/icons/README.md); MACVM_ICON picks another SVG.
+ICON_SVG="${MACVM_ICON:-$SRC/share/icons/macvm-icon-02-window-in-window.svg}"
+"$SRC/share/icons/make-icns.sh" "$ICON_SVG" "$APP/Contents/Resources/AppIcon.icns"
+# Guest OS glyphs (vector, drawn by the app as template images).
+cp -f "$SRC"/share/icons/os-*.svg "$APP/Contents/Resources/"
 cp "$BIN/macvm" "$APP/Contents/MacOS/MacVM"
 # The guest agent is copied into each guest through the read-only
 # macvm-tools share; it ships next to the main binary.

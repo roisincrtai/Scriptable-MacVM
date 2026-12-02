@@ -39,8 +39,9 @@ sources; every product goes into one output directory:
 | `<out>/swiftpm/` | SwiftPM scratch |
 
 Signing is ad-hoc; the virtualization entitlement needs no developer account.
-The app icon is one of the designs in `src/share/icon/` (`MACVM_ICON=…svg` picks
-another).
+The app icon is one of the designs in `share/icons/` (`MACVM_ICON=…svg` picks
+another). The guest OS glyphs shown for base VMs (`os-linux.svg`, `os-bsd.svg`)
+are vector images there too; macOS VMs use the system Apple logo.
 
 An ad-hoc signature changes with every build, so macOS asks again whether
 the rebuilt app may access the Documents folder (where the library lives).

@@ -50,7 +50,7 @@ let package = Package(
             dependencies: ["MacVMWire", "MacVMYAML", "MacVMBlockCache"],
             path: "src",
             // The rest of src/ belongs to other targets or to build.sh.
-            exclude: ["app", "blockcache", "guest-agent", "scripts", "share",
+            exclude: ["app", "blockcache", "guest-agent", "scripts",
                       "tests", "wire", "yaml"],
             sources: ["ui", "cli", "core"],
             linkerSettings: [

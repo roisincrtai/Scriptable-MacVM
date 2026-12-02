@@ -8,7 +8,7 @@ The app icon is **`macvm-icon-02-window-in-window.svg`** by default.
 `make-icns.sh` (macOS's own `sips` + `iconutil`). Use another design with:
 
 ```bash
-MACVM_ICON=src/share/icon/macvm-icon-14-window-grid.svg src/scripts/build.sh
+MACVM_ICON=share/icons/macvm-icon-14-window-grid.svg src/scripts/build.sh
 ```
 
 | # | File |

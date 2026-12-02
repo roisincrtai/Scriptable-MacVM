@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <!-- Linux guest: a penguin (macvm's own drawing). One colour; the app uses it as a template image. -->
+  <mask id="penguin" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+    <g fill="#fff">
+      <ellipse cx="50" cy="23" rx="22" ry="21"/>
+      <path d="M31 30 C20 44 10 64 12 80 C16 92 36 93 50 93 C64 93 84 92 88 80 C90 64 80 44 69 30 Z"/>
+      <ellipse cx="32.5" cy="93" rx="14.5" ry="6"/>
+      <ellipse cx="67.5" cy="93" rx="14.5" ry="6"/>
+    </g>
+    <g fill="#000">
+      <path d="M50 47 C36 48 27 59 27 72 C27 81 39 85 50 85 C61 85 73 81 73 72 C73 59 64 48 50 47 Z"/>
+      <ellipse cx="43" cy="21" rx="6" ry="8"/>
+      <ellipse cx="57" cy="21" rx="6" ry="8"/>
+    </g>
+    <g fill="#fff">
+      <ellipse cx="44" cy="22" rx="2.5" ry="3.5"/>
+      <ellipse cx="56" cy="22" rx="2.5" ry="3.5"/>
+    </g>
+  </mask>
+  <rect width="100" height="100" fill="#000" mask="url(#penguin)"/>
+</svg>
