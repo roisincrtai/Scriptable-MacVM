@@ -245,9 +245,11 @@ private struct SidebarRow: View {
     @ObservedObject var controller: VMController
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: controller.settings?.disposable != nil ? "flame"
-                  : controller.settings?.linked == nil ? "desktopcomputer" : "link")
+        // The icon lines up with the name (the first line), like the
+        // disclosure arrow beside it.
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            VMIcon(settings: controller.settings)
+                .alignmentGuide(.firstTextBaseline) { d in d[VerticalAlignment.center] + 4.5 }
                 .foregroundStyle(.secondary)
                 .help(controller.settings?.kindName ?? "")
             VStack(alignment: .leading, spacing: 2) {

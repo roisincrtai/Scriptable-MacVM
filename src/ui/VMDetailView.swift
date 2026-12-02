@@ -155,8 +155,7 @@ struct VMDetailView: View {
     private var header: some View {
         Section {
             HStack(alignment: .center, spacing: 12) {
-                Image(systemName: controller.settings?.disposable != nil ? "flame" : "desktopcomputer")
-                    .font(.system(size: 34))
+                VMIcon(settings: controller.settings, size: 34)
                     .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(controller.name).font(.title2.bold())

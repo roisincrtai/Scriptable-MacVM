@@ -1,5 +1,34 @@
 import Foundation
 
+/// The guest OS family of a VM, from vm.yaml's `os` (nil means macOS).
+enum GuestFamily {
+    case macOS, linux, bsd, other
+
+    init(os: String?) {
+        switch os?.lowercased() {
+        case nil, "macos": self = .macOS
+        case "linux": self = .linux
+        case let s? where s.hasSuffix("bsd"): self = .bsd
+        default: self = .other
+        }
+    }
+
+    /// macvm's own glyphs (drawn by the app), named like SF Symbols.
+    static let linuxIcon = "macvm.os.linux"
+    static let bsdIcon = "macvm.os.bsd"
+
+    /// The icon name for a base VM of this family: an SF Symbol or one of
+    /// the names above.
+    var iconName: String {
+        switch self {
+        case .macOS: return "apple.logo"
+        case .linux: return Self.linuxIcon
+        case .bsd: return Self.bsdIcon
+        case .other: return "desktopcomputer"
+        }
+    }
+}
+
 /// The library as one table: every VM and snapshot, in tree order (a VM,
 /// clones whose snapshot is gone, then each snapshot followed by the VMs
 /// made from it).  Shown by the app's Virtual Machines page and
@@ -21,12 +50,15 @@ enum MachineTable {
         /// For a clone: the VM and snapshot it was made from.
         var parent: String?
         var snapshot: String?
+        /// Guest OS family from vm.yaml (nil: macOS).
+        var os: String?
 
         var icon: String {
             switch type {
             case "disposable clone": return "flame"
             case "linked clone": return "link"
             case "snapshot": return state.contains("live") ? "camera.fill" : "camera"
+            case "base": return GuestFamily(os: os).iconName
             default: return "desktopcomputer"
             }
         }
@@ -54,7 +86,7 @@ enum MachineTable {
                            type: s?.disposable != nil ? "disposable clone" : s?.linked != nil ? "linked clone" : "base",
                            cpus: s?.cpuCount, disks: s.map { $0.guestDiskCount },
                            storageBytes: size(b.footprintURLs), state: state(b),
-                           parent: origin?.parent, snapshot: origin?.snapshot))
+                           parent: origin?.parent, snapshot: origin?.snapshot, os: s?.os))
             let snaps = (s?.snapshots ?? []).sorted { $0.created < $1.created }
             let children = bundles.filter { (settings[$0.name] ?? nil)?.origin?.parent == b.name }
             let snapNames = Set(snaps.map(\.name))

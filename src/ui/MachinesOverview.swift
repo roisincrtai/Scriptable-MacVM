@@ -17,7 +17,7 @@ struct MachinesOverview: View {
             Table(rows, selection: $selection, sortOrder: $sortOrder) {
                 TableColumn("VM", value: \.name) { row in
                     HStack(spacing: 6) {
-                        Image(systemName: row.icon).foregroundStyle(.secondary)
+                        MachineIcon(name: row.icon).foregroundStyle(.secondary)
                         Text(row.name).lineLimit(1)
                     }
                 }
