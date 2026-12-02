@@ -21,8 +21,9 @@ Everything below is a `macvm` command. Get the authoritative syntax with
   build folder. Use the CLI by its full path, e.g. `M=build/macvm/bin/macvm`.
 - The app owns running VMs. Most commands talk to it; it is launched if needed.
   Check it answers: `$M list`.
-- VMs live in `~/Documents/macvm/<NAME>/` (or `$MACVM_HOME`). Network settings
-  for all VMs: `~/Documents/macvm/network.yaml`.
+- VMs live in `~/Documents/macvm/vms/<NAME>/` (library: `$MACVM_HOME`). Network settings
+  for all VMs: `~/Documents/macvm/config/network.yaml`. Also `run/` (app socket),
+  `logs/`, `tmp/` and `lazy_cache/` in the library.
 - After a rebuild, macOS may ask the person to let the app access Documents.
   If `$M list` hangs or the CLI says the app's socket did not appear, a
   permission prompt is waiting: ask the person to click Allow. Do not click

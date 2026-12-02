@@ -48,6 +48,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Also needed when the binary is started from a terminal.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        // The library (and with it the control socket the CLI talks to)
+        // starts now, not when its window first appears: a launch in the
+        // background shows no window.
+        _ = LibraryModel.shared
         PortForwarder.shared.start()
     }
 

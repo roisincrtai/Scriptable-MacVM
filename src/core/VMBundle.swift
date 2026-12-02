@@ -184,7 +184,13 @@ struct VMBundle {
 
     /// The library this VM is in.
     var libraryRoot: URL {
-        if isDisposableClone { return url.deletingLastPathComponent().deletingLastPathComponent() }
+        if isDisposableClone {
+            // <home>/lazy_cache/<name> belongs to the library's vms/; a
+            // lazy_cache inside any other folder of VMs belongs to that folder.
+            let cache = url.deletingLastPathComponent().standardizedFileURL
+            if cache == Library.lazyCache(in: Library.root).standardizedFileURL { return Library.root }
+            return cache.deletingLastPathComponent()
+        }
         return url.deletingLastPathComponent()
     }
 

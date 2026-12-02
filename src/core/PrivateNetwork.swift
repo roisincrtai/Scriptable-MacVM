@@ -4,7 +4,7 @@ import MacVMYAML
 import Virtualization
 import vmnet
 
-/// Settings of the private NAT network, in <library>/network.yaml (the app,
+/// Settings of the private NAT network, in <library>/config/network.yaml (the app,
 /// the CLI and scripts all read and write this file).
 struct PrivateNetworkConfig: Codable, Equatable {
     /// The network, as CIDR (/16 … /28).
@@ -40,7 +40,7 @@ struct PrivateNetworkConfig: Codable, Equatable {
         var name: String?
     }
 
-    static var url: URL { Library.root.appendingPathComponent("network.yaml") }
+    static var url: URL { _ = Library.root; return Library.configDirectory.appendingPathComponent("network.yaml") }
 
     /// The settings with every address spelled out (range, DNS).
     static func load() -> PrivateNetworkConfig {
@@ -85,7 +85,7 @@ struct PrivateNetworkConfig: Codable, Equatable {
     func save() throws {
         try validated()
         let c = resolved()
-        try FileManager.default.createDirectory(at: Library.root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: Library.configDirectory, withIntermediateDirectories: true)
         let enc = YAMLEncoder()
         enc.headerComment = "MacVM private NAT network. Applies when no VM on it is running."
         try enc.encode(c).write(to: Self.url, atomically: true, encoding: .utf8)

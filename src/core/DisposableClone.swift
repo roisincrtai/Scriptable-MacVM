@@ -138,7 +138,7 @@ struct DisposableCacheConfig: Codable, Equatable {
     /// Free space file disks must leave on the host volume (nil: 20 GB).
     var minFreeBytes: UInt64?
 
-    static var url: URL { Library.root.appendingPathComponent("cache.yaml") }
+    static var url: URL { _ = Library.root; return Library.configDirectory.appendingPathComponent("cache.yaml") }
 
     static func load() -> DisposableCacheConfig {
         guard let text = try? String(contentsOf: url, encoding: .utf8),
@@ -147,7 +147,7 @@ struct DisposableCacheConfig: Codable, Equatable {
     }
 
     func save() throws {
-        try FileManager.default.createDirectory(at: Library.root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: Library.configDirectory, withIntermediateDirectories: true)
         let enc = YAMLEncoder()
         enc.headerComment = "MacVM: RAM for the write caches of disposable clones."
         try enc.encode(self).write(to: DisposableCacheConfig.url, atomically: true, encoding: .utf8)

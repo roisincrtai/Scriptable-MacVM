@@ -42,9 +42,27 @@ Signing is ad-hoc; the virtualization entitlement needs no developer account.
 The app icon is one of the designs in `src/share/icon/` (`MACVM_ICON=…svg` picks
 another).
 
+## The library
+
+`~/Documents/macvm/` (or `MACVM_HOME`):
+
+| Folder | What |
+|---|---|
+| `vms/<name>/` | the VM folders |
+| `config/` | `network.yaml` (private network, port forwards), `cache.yaml` (disposable clones' RAM) |
+| `lazy_cache/` | what running disposable clones need on disk; emptied when the app quits and at launch |
+| `logs/` | log files |
+| `run/` | the app's control socket and other runtime files |
+| `tmp/` | transient files; macvm's own are under `tmp/macvm/` |
+
+A library of the older layout (VM folders and `network.yaml` at the top) is
+moved into this one the first time macvm runs: folders are renamed in
+place, nothing is copied, a name that already exists is left alone and
+reported, and nothing moves while a VM is in use.
+
 ## A VM is a folder
 
-`~/Documents/macvm/<name>/` (library root: `MACVM_HOME`):
+`~/Documents/macvm/vms/<name>/`:
 
 | File | What |
 |---|---|

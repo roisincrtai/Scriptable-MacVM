@@ -1,7 +1,7 @@
 import Foundation
 import MacVMWire
 
-// App control socket: <library>/.macvm-app.sock (or a short /tmp fallback),
+// App control socket: <library>/run/macvm-app.sock (or a short /tmp fallback),
 // served by MacVM.app.  Everything a human can do in the app can be done
 // here, and the app's UI shows the result live.  The CLI routes library-
 // level commands through it whenever the app is running (and `start` /
@@ -91,7 +91,11 @@ struct AppReply: Codable {
 }
 
 extension Library {
-    static var appSocketPath: String { socketPath(for: root.appendingPathComponent(".macvm-app.sock")) }
+    static var appSocketPath: String {
+        _ = root   // the layout migration (it clears a stale socket of the old layout)
+        try? FileManager.default.createDirectory(at: runDirectory, withIntermediateDirectories: true)
+        return socketPath(for: runDirectory.appendingPathComponent("macvm-app.sock"))
+    }
 }
 
 enum AppClient {
