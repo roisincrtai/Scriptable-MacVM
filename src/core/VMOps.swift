@@ -397,44 +397,79 @@ enum VMOps {
         }
     }
 
-    /// Attaches a disk served by an external NBD server (VM stopped); it shows
-    /// up in the guest after the VM's own disks at the next boot.
-    static func attachNBD(_ bundle: VMBundle, url urlIn: String, readOnly: Bool) throws {
-        var url = urlIn
-        if url.hasPrefix("/") || url.hasPrefix("~") || url.hasPrefix(".") {
-            // A raw disk image on the host: attached directly as a file.
-            let path = URL(fileURLWithPath: (url as NSString).expandingTildeInPath).standardizedFileURL
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: path.path, isDirectory: &isDir), !isDir.boolValue else {
-                throw MacVMError("\(path.path) is not a file (create one with mkfile -n SIZE PATH)")
-            }
-            let size = (try? FileManager.default.attributesOfItem(atPath: path.path)[.size] as? UInt64) ?? 0
-            guard size > 0, size % 512 == 0 else { throw MacVMError("\(path.path): size must be a non-zero multiple of 512") }
-            url = path.absoluteString
+    /// The form a `disk attach` / `detach` argument is stored in: a raw image
+    /// path becomes the canonical file:// URL of an existing, checked image
+    /// (call it where the path was typed: relative paths are resolved
+    /// against the current directory); NBD URLs are kept as they are.
+    static func normalizeAttachment(_ spec: String, library: URL = Library.root) throws -> String {
+        if let u = URL(string: spec), u.isFileURL {
+            return try ExternalImages.resolve(u.path, library: library).absoluteString
         }
-        guard let u = URL(string: url), ["nbd", "nbds", "nbd+unix", "nbds+unix", "file"].contains(u.scheme ?? "") else {
-            throw MacVMError("expected a raw image file path, nbd://HOST[:PORT]/EXPORT or nbd+unix:///EXPORT?socket=PATH, got \(url)")
+        if spec.hasPrefix("/") || spec.hasPrefix("~") || spec.hasPrefix(".") || !spec.contains("://") {
+            return try ExternalImages.resolve(spec, library: library).absoluteString
         }
-        try withLock(bundle, "settings") {
+        guard let u = URL(string: spec), ["nbd", "nbds", "nbd+unix", "nbds+unix"].contains(u.scheme ?? "") else {
+            throw MacVMError("expected a raw image file path, nbd://HOST[:PORT]/EXPORT or nbd+unix:///EXPORT?socket=PATH, got \(spec)")
+        }
+        return spec
+    }
+
+    /// Attaches a disk macvm does not own (VM stopped; it shows up in the
+    /// guest after the VM's own disks at the next boot): a raw image file on
+    /// the host or a disk of an external NBD server.  For a disposable clone
+    /// the record lives only in the app's memory.  The image itself is never
+    /// changed, moved or deleted by macvm.  Returns the record.
+    @discardableResult
+    static func attachNBD(_ bundle: VMBundle, url urlIn: String, readOnly: Bool, label wanted: String? = nil) throws -> NBDDiskRecord {
+        try refuseIfSuspended(bundle, "attach a disk")
+        let url = try normalizeAttachment(urlIn, library: bundle.libraryRoot)
+        let isFile = URL(string: url)?.isFileURL == true
+        return try withLock(bundle, "settings") {
             var s = try bundle.loadSettings()
             var list = s.nbdDisks ?? []
-            guard !list.contains(where: { $0.url == url }) else { throw MacVMError("\(url) is already attached") }
-            list.append(NBDDiskRecord(url: url, readOnly: readOnly))
+            guard !list.contains(where: { $0.url == url }) else { throw MacVMError("\(isFile ? URL(string: url)!.path : url) is already attached to \(bundle.name)") }
+            let taken = Set(list.compactMap(\.label) + s.extraDiskList.map(\.label))
+            let label = wanted ?? {
+                let stem = isFile ? "img" : "nbd"
+                var n = 1
+                while taken.contains("\(stem)\(n)") { n += 1 }
+                return "\(stem)\(n)"
+            }()
+            try ExtraDisks.validate(label: label)
+            guard !taken.contains(label) else { throw MacVMError("\(bundle.name) already has a disk labelled \(label)") }
+            let record = NBDDiskRecord(url: url, readOnly: readOnly, label: label)
+            list.append(record)
             s.nbdDisks = list
             try bundle.save(s)
+            return record
         }
     }
 
-    static func detachNBD(_ bundle: VMBundle, url urlIn: String) throws {
-        let url = urlIn.hasPrefix("/") || urlIn.hasPrefix("~")
-            ? URL(fileURLWithPath: (urlIn as NSString).expandingTildeInPath).standardizedFileURL.absoluteString : urlIn
-        try withLock(bundle, "settings") {
+    /// Detaches an attached disk by label, path or URL (VM stopped).  An
+    /// image file stays where it is, untouched.  Returns the record.
+    @discardableResult
+    static func detachNBD(_ bundle: VMBundle, url spec: String) throws -> NBDDiskRecord {
+        try refuseIfSuspended(bundle, "detach a disk")
+        // The same file may be named by another path (symbolic links,
+        // relative to the current directory), or be gone already.
+        var candidates: Set<String> = [spec]
+        if let u = URL(string: spec), u.isFileURL { candidates.insert(u.standardizedFileURL.absoluteString) }
+        if spec.hasPrefix("/") || spec.hasPrefix("~") || spec.hasPrefix(".") || spec.contains("/") {
+            let expanded = (spec as NSString).expandingTildeInPath
+            let absolute = expanded.hasPrefix("/") ? expanded : FileManager.default.currentDirectoryPath + "/" + expanded
+            candidates.insert(URL(fileURLWithPath: absolute).standardizedFileURL.absoluteString)
+            if let real = try? ExternalImages.canonicalExisting(absolute) { candidates.insert(real.absoluteString) }
+        }
+        return try withLock(bundle, "settings") {
             var s = try bundle.loadSettings()
-            let before = s.nbdDisks?.count ?? 0
-            s.nbdDisks = s.nbdDisks?.filter { $0.url != url }
-            guard (s.nbdDisks?.count ?? 0) < before else { throw MacVMError("\(url) is not attached") }
+            let list = s.nbdDisks ?? []
+            guard let record = list.first(where: { $0.label == spec }) ?? list.first(where: { candidates.contains($0.url) }) else {
+                throw MacVMError("\(bundle.name) has no attached disk \(spec) (see macvm disk \(bundle.name) list)")
+            }
+            s.nbdDisks = list.filter { $0 != record }
             if s.nbdDisks?.isEmpty == true { s.nbdDisks = nil }
             try bundle.save(s)
+            return record
         }
     }
 

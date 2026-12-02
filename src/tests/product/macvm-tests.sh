@@ -15,26 +15,27 @@ MACVM=${MACVM:-macvm}
 BASE=${BASE:?set BASE to an installed VM}
 SNAP=${SNAP:?set SNAP to one of its snapshots}
 LIB=${MACVM_HOME:-$HOME/Documents/macvm}
+VMS="$LIB/vms"                      # VM folders (config/, run/, lazy_cache/ beside it)
 OFFLINE=0; ONLY=""
 while [ $# -gt 0 ]; do
     case $1 in --offline) OFFLINE=1 ;; --only) ONLY=$2; shift ;; esac; shift
 done
 PASS=0; FAIL=0; FAILED=()
 M() { "$MACVM" "$@"; }
-yaml() { grep -E "^[[:space:]]*$2:" "$LIB/$1/vm.yaml" | head -1 | sed -E "s/^[[:space:]]*$2: *//"; }
-ip_of() { grep -A6 "^network:" "$LIB/$1/vm.yaml" | grep -E "^[[:space:]]+ip:" | awk '{print $2}'; }
+yaml() { grep -E "^[[:space:]]*$2:" "$VMS/$1/vm.yaml" | head -1 | sed -E "s/^[[:space:]]*$2: *//"; }
+ip_of() { grep -A6 "^network:" "$VMS/$1/vm.yaml" | grep -E "^[[:space:]]+ip:" | awk '{print $2}'; }
 gx() { timeout "${3:-60}" "$MACVM" exec "$1" -- sh -c "$2" 2>/dev/null; }
-entries() { "$MACVM" debug qcow2 info "$LIB/$BASE/disk0.qcow2" 2>/dev/null; }
+entries() { "$MACVM" debug qcow2 info "$VMS/$BASE/disk0.qcow2" 2>/dev/null; }
 wait_agent() { local i; for i in $(seq "${2:-120}"); do gx "$1" true 10 && return 0; sleep 1; done; return 1; }
 wait_stopped() { local i; for i in $(seq 60); do M list | grep -qE "^$1[[:space:]]+(stopped|suspended)" && return 0; sleep 1; done; return 1; }
 app_pid() { pgrep -f "MacVM.app/Contents/MacOS/MacVM" | head -1; }
 cleanup() {
     local v
     for v in mt-c mt-b mt-a mt-x mt-r mt-n1 mt-n2 mt-br; do
-        [ -d "$LIB/$v" ] || continue
+        [ -d "$VMS/$v" ] || continue
         M stop "$v" --force >/dev/null 2>&1; wait_stopped "$v" >/dev/null
     done
-    for v in mt-c mt-b mt-r mt-x mt-a mt-n2 mt-n1 mt-br; do [ -d "$LIB/$v" ] && M delete "$v" >/dev/null 2>&1; done
+    for v in mt-c mt-b mt-r mt-x mt-a mt-n2 mt-n1 mt-br; do [ -d "$VMS/$v" ] && M delete "$v" >/dev/null 2>&1; done
     M network unreserve 02:00:00:00:00:42 >/dev/null 2>&1
     true
 }
@@ -63,9 +64,9 @@ t_qcow2_selftest() {
 
 t_clone_linked() {
     need M clone "$BASE" mt-a --snapshot "$SNAP" --hostname mt-alpha >/dev/null || return 1
-    local files; files=$(ls "$LIB/mt-a" | tr '\n' ' ')
+    local files; files=$(ls "$VMS/mt-a" | tr '\n' ' ')
     [ "$files" = "nvram.bin vm.yaml " ] || { echo "clone folder holds: $files"; return 1; }
-    grep -q "^linked:" "$LIB/mt-a/vm.yaml" || { echo "no link in vm.yaml"; return 1; }
+    grep -q "^linked:" "$VMS/mt-a/vm.yaml" || { echo "no link in vm.yaml"; return 1; }
     [ "$(yaml mt-a macAddress)" != "$(yaml "$BASE" macAddress)" ] || { echo "same MAC as $BASE"; return 1; }
     [ "$(yaml mt-a machineIdentifier)" != "$(yaml "$BASE" machineIdentifier)" ] || { echo "same machine identifier"; return 1; }
     [ "$(yaml mt-a pendingHostname)" = "mt-alpha" ] || { echo "hostname not pending"; return 1; }
@@ -80,7 +81,7 @@ t_clone_refusals() {
     refuse M clone "$BASE" mt-x --snapshot no-such-snap || return 1
     refuse M clone "$BASE" "bad name" --snapshot "$SNAP" || return 1
     refuse M clone "$BASE" mt-x --snapshot "$SNAP" --hostname "bad_host" || return 1
-    [ ! -d "$LIB/mt-x" ] || { echo "a refused clone left a folder"; return 1; }
+    [ ! -d "$VMS/mt-x" ] || { echo "a refused clone left a folder"; return 1; }
     echo "missing snapshot, existing name, bad names refused; nothing left behind"
 }
 
@@ -89,7 +90,7 @@ t_clone_snapshots() {
     entries | grep -q "@s1" || { echo "clone snapshot not stored as head@s1"; return 1; }
     need M snapshot mt-a rename s1 s2 >/dev/null || return 1
     entries | grep -q "@s2" && ! entries | grep -q "@s1" || { echo "rename not in the image"; return 1; }
-    [ -d "$LIB/mt-a/snapshots/s2" ] || { echo "side files not renamed"; return 1; }
+    [ -d "$VMS/mt-a/snapshots/s2" ] || { echo "side files not renamed"; return 1; }
     refuse M snapshot mt-a rename s2 "bad/name" || return 1
     need M snapshot mt-a restore s2 >/dev/null || return 1
     echo "save, rename, restore on a linked clone"
@@ -116,11 +117,11 @@ t_delete_rules() {
     refuse M delete "$BASE" || return 1                            # has linked clones
     local before; before=$(entries | grep -c "clone:")
     need M delete mt-b >/dev/null || return 1
-    [ ! -d "$LIB/mt-b" ] || { echo "folder left"; return 1; }
+    [ ! -d "$VMS/mt-b" ] || { echo "folder left"; return 1; }
     [ "$(entries | grep -c "clone:")" -lt "$before" ] || { echo "head not removed from the image"; return 1; }
     need M snapshot mt-a delete s2 >/dev/null || return 1
     entries | grep -q "@s2" && { echo "snapshot entry left"; return 1; }
-    M debug qcow2 check "$LIB/$BASE/disk0.qcow2" | grep -q "^OK (0 leaked" || { echo "image check failed"; return 1; }
+    M debug qcow2 check "$VMS/$BASE/disk0.qcow2" | grep -q "^OK (0 leaked" || { echo "image check failed"; return 1; }
     echo "parents refused; clone's head and snapshot entries removed; image OK"
 }
 
@@ -252,18 +253,18 @@ t_app_survives_dropped_clients() {
 t_stop_and_check() {
     local v; for v in mt-a mt-n1; do M stop "$v" >/dev/null 2>&1; done
     for v in mt-a mt-n1; do wait_stopped "$v" || { M stop "$v" --force >/dev/null; wait_stopped "$v"; }; done
-    M debug qcow2 check "$LIB/$BASE/disk0.qcow2" | grep -q "^OK (0 leaked" || { echo "image check failed after running clones"; return 1; }
+    M debug qcow2 check "$VMS/$BASE/disk0.qcow2" | grep -q "^OK (0 leaked" || { echo "image check failed after running clones"; return 1; }
     echo "clones stopped; $BASE's image consistent, no leaks"
 }
 
 t_delete_reclaims_space() {
     # mt-n1 wrote 200 MB of its own; deleting it must give that back at once.
     local before after
-    before=$(du -k "$LIB/$BASE/disk0.qcow2" | awk '{print $1}')
+    before=$(du -k "$VMS/$BASE/disk0.qcow2" | awk '{print $1}')
     need M delete mt-n1 >/dev/null || return 1
-    after=$(du -k "$LIB/$BASE/disk0.qcow2" | awk '{print $1}')
+    after=$(du -k "$VMS/$BASE/disk0.qcow2" | awk '{print $1}')
     [ $((before - after)) -gt 150000 ] || { echo "only $(( (before - after) / 1024 )) MB given back"; return 1; }
-    M debug qcow2 check "$LIB/$BASE/disk0.qcow2" | grep -q "^OK (0 leaked" || { echo "image check failed"; return 1; }
+    M debug qcow2 check "$VMS/$BASE/disk0.qcow2" | grep -q "^OK (0 leaked" || { echo "image check failed"; return 1; }
     echo "deleting a linked VM gave back $(( (before - after) / 1024 )) MB on the host"
 }
 
@@ -282,9 +283,9 @@ t_bridged_boot() {
 # ---------------------------------------------------------------- run
 
 echo "macvm product tests: base $BASE, snapshot $SNAP"
-pgrep -fq "MacVM.app/Contents/MacOS/MacVM" || { open -a "$(dirname "$(dirname "$(readlink "$MACVM" || echo "$MACVM")")")/../MacVM.app" 2>/dev/null || true; sleep 4; }
-for i in $(seq 30); do [ -S "$LIB/.macvm-app.sock" ] && break; sleep 1; done
-[ -S "$LIB/.macvm-app.sock" ] || { echo "MacVM is not answering (no $LIB/.macvm-app.sock); is it waiting on a permission prompt?"; exit 2; }
+pgrep -fq "Scriptable MacVM.app/Contents/MacOS/MacVM" || { "$MACVM" app open >/dev/null 2>&1 || true; sleep 4; }
+for i in $(seq 30); do [ -S "$LIB/run/macvm-app.sock" ] && break; sleep 1; done
+[ -S "$LIB/run/macvm-app.sock" ] || { echo "MacVM is not answering (no $LIB/run/macvm-app.sock); is it waiting on a permission prompt?"; exit 2; }
 cleanup
 check engine.qcow2-selftest            t_qcow2_selftest
 check clone.linked                      t_clone_linked

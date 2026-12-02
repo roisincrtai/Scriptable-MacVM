@@ -581,6 +581,31 @@ final class VMController: NSObject, ObservableObject, Identifiable {
         reload()
     }
 
+    /// Attaches an image file or NBD disk macvm does not own (VM stopped).
+    func attachDisk(url: String, readOnly: Bool, label: String?) throws -> NBDDiskRecord {
+        guard session == nil else {
+            throw MacVMError("\(name) is running, and Virtualization cannot add a disk to a running VM: stop \(name), attach, then start it again")
+        }
+        guard !isInstalling else { throw MacVMError("\(name) is being installed") }
+        let rec = try VMOps.attachNBD(bundle, url: url, readOnly: readOnly, label: label)
+        note("attached \(URL(string: rec.url).map { $0.isFileURL ? $0.path : rec.url } ?? rec.url) as \(rec.label ?? "?")\(rec.readOnly ? " (read-only)" : "")")
+        reload()
+        return rec
+    }
+
+    /// Detaches an attached disk by label, path or URL (VM stopped); an
+    /// image file is left untouched.
+    func detachDisk(_ spec: String) throws -> NBDDiskRecord {
+        guard session == nil else {
+            throw MacVMError("\(name) is running, and Virtualization cannot remove a disk from a running VM: stop \(name) first")
+        }
+        guard !isInstalling else { throw MacVMError("\(name) is being installed") }
+        let rec = try VMOps.detachNBD(bundle, url: spec)
+        note("detached \(rec.label ?? URL(string: rec.url)?.path ?? rec.url)")
+        reload()
+        return rec
+    }
+
     func addShare(spec: String) throws -> String {
         let share = try VMOps.addShare(bundle, spec: spec)
         let message = "share \(share.name) → \(share.url.path)\(share.readOnly ? " (ro)" : "")"

@@ -31,6 +31,9 @@ struct MacVMApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// `macvm app quit`: quit without the confirmation alert.
+    static var quitWithoutAsking = false
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         // A single instance: if MacVM already runs (from any copy of the
         // app), bring it forward and quit this one.
@@ -50,7 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         // The library (and with it the control socket the CLI talks to)
         // starts now, not when its window first appears: a launch in the
-        // background shows no window.
+        // background (`macvm app open`) shows no window.
         _ = LibraryModel.shared
         PortForwarder.shared.start()
     }
@@ -59,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Running disposable clones are powered off without asking: they
         // are gone at quit by design.
         let busy = LibraryModel.shared.runningKeptCount
-        guard busy > 0 else { return .terminateNow }
+        guard busy > 0, !AppDelegate.quitWithoutAsking else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = busy == 1 ? "A virtual machine is running." : "\(busy) virtual machines are running."
         alert.informativeText = "Quitting powers them off immediately (like pulling the plug) and cancels any install in progress."

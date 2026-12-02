@@ -311,8 +311,9 @@ struct VMDetailView: View {
             }
             ForEach(controller.settings?.nbdDisks ?? [], id: \.url) { d in
                 let u = URL(string: d.url)
-                LabeledContent(u?.isFileURL == true ? "image" : "NBD",
-                               value: (u?.isFileURL == true ? u!.path : d.url) + (d.readOnly ? " (read-only)" : ""))
+                LabeledContent(d.label ?? (u?.isFileURL == true ? "image" : "NBD"),
+                               value: (u?.isFileURL == true ? u!.path + " (attached image, not owned by macvm)" : "NBD " + d.url)
+                                   + (d.readOnly ? " (read-only)" : ""))
             }
             ForEach(controller.settings?.extraDiskList ?? [], id: \.label) { d in
                 HStack {

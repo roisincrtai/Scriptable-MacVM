@@ -11,8 +11,11 @@ final class DiskSet {
     let images: [QCOW2Disk]
     /// A disposable clone's cached snapshot disks.
     let disposable: DisposableStorage?
-    /// Disks from external NBD servers, attached after the qcow2 disks.
+    /// Attached disks macvm does not own (image files, external NBD
+    /// servers), after the qcow2 disks.
     let external: [NBDDiskRecord]
+    /// Those image files, claimed for this run (one read-write user at a time).
+    private let imageClaims: ExternalImageClaims
     /// File and RAM disks macvm owns, attached last.
     let extra: ExtraDiskSet
     private let server: NBDServer
@@ -25,14 +28,24 @@ final class DiskSet {
 
     init(bundle: VMBundle, settings: VMSettings) throws {
         self.bundle = bundle
+        let claims = try ExternalImageClaims(bundle: bundle, records: settings.nbdDisks ?? [])
+        imageClaims = claims
         var exports: [String: BlockDevice] = [:]
         if settings.disposable != nil {
-            let storage = try DisposableStorage(bundle: bundle, settings: settings)
+            let storage: DisposableStorage
+            do { storage = try DisposableStorage(bundle: bundle, settings: settings) } catch {
+                claims.release()
+                throw error
+            }
             disposable = storage
             images = []
             for (i, d) in storage.disks.enumerated() { exports["disk\(i)"] = d }
         } else {
-            let images = try bundle.openDisks(settings)
+            let images: [QCOW2Disk]
+            do { images = try bundle.openDisks(settings) } catch {
+                claims.release()
+                throw error
+            }
             self.images = images
             disposable = nil
             for (i, img) in images.enumerated() { exports["disk\(i)"] = img }
@@ -42,6 +55,7 @@ final class DiskSet {
         let extra: ExtraDiskSet
         do { extra = try ExtraDiskSet(bundle: bundle, settings: settings) } catch {
             disposable?.close()
+            claims.release()
             throw error
         }
         for (label, r) in extra.ram { exports[ExtraDiskSet.exportName(label)] = r }
@@ -51,6 +65,7 @@ final class DiskSet {
         do { try server.start() } catch {
             disposable?.close()
             extra.close()
+            claims.release()
             throw error
         }
     }
@@ -73,16 +88,20 @@ final class DiskSet {
         }
         let ext: [VZStorageDeviceConfiguration] = try external.map { d in
             guard let url = URL(string: d.url) else { throw MacVMError("bad NBD URL \(d.url)") }
+            let dev: VZVirtioBlockDeviceConfiguration
             if url.isFileURL {
                 // A raw image file on the host, attached directly (no server).
                 guard FileManager.default.fileExists(atPath: url.path) else { throw MacVMError("disk image \(url.path) is missing") }
                 let attachment = try VZDiskImageStorageDeviceAttachment(
                     url: url, readOnly: d.readOnly, cachingMode: .uncached, synchronizationMode: .full)
-                return VZVirtioBlockDeviceConfiguration(attachment: attachment)
+                dev = VZVirtioBlockDeviceConfiguration(attachment: attachment)
+            } else {
+                let attachment = try VZNetworkBlockDeviceStorageDeviceAttachment(
+                    url: url, timeout: 10, isForcedReadOnly: d.readOnly, synchronizationMode: .full)
+                dev = VZVirtioBlockDeviceConfiguration(attachment: attachment)
             }
-            let attachment = try VZNetworkBlockDeviceStorageDeviceAttachment(
-                url: url, timeout: 10, isForcedReadOnly: d.readOnly, synchronizationMode: .full)
-            return VZVirtioBlockDeviceConfiguration(attachment: attachment)
+            if let label = d.label { dev.blockDeviceIdentifier = label }
+            return dev
         }
         return own + ext + (try extra.storageDevices(server: server, events: clientEvents))
     }
@@ -92,11 +111,13 @@ final class DiskSet {
     }
 
     /// Stops serving; a disposable clone's changes are dropped here.
+    /// Attached image files are left as they are (macvm does not own them).
     func close() {
         server.stop()
         for img in images { try? img.flush() }
         disposable?.close()
         extra.close()
+        imageClaims.release()
     }
 }
 

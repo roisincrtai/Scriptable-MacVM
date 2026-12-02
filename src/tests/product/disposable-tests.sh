@@ -23,6 +23,7 @@ MACVM=${MACVM:-macvm}
 BASE=${BASE:?set BASE to an installed VM}
 SNAP=${SNAP:?set SNAP to one of its snapshots}
 LIB=${MACVM_HOME:-$HOME/Documents/macvm}
+VMS="$LIB/vms"                      # VM folders (config/, run/, lazy_cache/ beside it)
 RO_BASE=${RO_BASE:-$BASE}
 ONLY=""
 while [ $# -gt 0 ]; do case $1 in --only) ONLY=$2; shift ;; esac; shift; done
@@ -43,15 +44,15 @@ used() { M cache --json | jq .usedBytes; }
 share_of() { M cache --json | jq "[.shares[] | select(.owner == \"$1\") | .bytes] | add // -1"; }
 mine_in_cache() { ls -A "$CACHE" 2>/dev/null | grep -E '^dt-' | tr '\n' ' '; }
 mib() { echo $(( $1 << 20 )); }
-root_entries() { ls -A "$LIB" | grep -vE '^(lazy_cache|cache\.yaml|\.DS_Store|\.macvm-app\.sock)$' | tr '\n' ' '; }
+root_entries() { ls -A "$VMS" | grep -vE '^\.DS_Store$' | tr '\n' ' '; }
 ROOT0=""; BASE_SUM=""
 root_same() { [ "$(root_entries)" = "$ROOT0" ] || { echo "library root changed: [$ROOT0] → [$(root_entries)]"; return 1; }; }
-base_sum() { (cd "$LIB/$BASE" && find . -type f ! -name .DS_Store ! -name '.lock' ! -name '.disk*.qcow2.lock' -print0 | sort -z | xargs -0 shasum -a 256) | shasum -a 256 | cut -c1-16; }
+base_sum() { (cd "$VMS/$BASE" && find . -type f ! -name .DS_Store ! -name '.lock' ! -name '.disk*.qcow2.lock' -print0 | sort -z | xargs -0 shasum -a 256) | shasum -a 256 | cut -c1-16; }
 base_same() { local now; now=$(base_sum); [ "$now" = "$BASE_SUM" ] || { echo "$BASE's files changed"; return 1; }; }
 others_running() { M list --json | jq -r '.[] | select(.state != "stopped" and (.name | startswith("dt-") | not)) | .name' | tr '\n' ' '; }
 cleanup() {
     local v; for v in dt-a dt-b dt-c dt-d dt-ro dt-x; do stop_vm "$v"; exists "$v" && M delete "$v" >/dev/null 2>&1; done
-    if [ -n "${SAVED_CACHE_YAML:-}" ]; then printf '%s\n' "$SAVED_CACHE_YAML" > "$LIB/cache.yaml"; else rm -f "$LIB/cache.yaml"; fi
+    if [ -n "${SAVED_CACHE_YAML:-}" ]; then printf '%s\n' "$SAVED_CACHE_YAML" > "$LIB/config/cache.yaml"; else rm -f "$LIB/config/cache.yaml"; fi
     true
 }
 check() {
@@ -67,12 +68,12 @@ need() { "$@" || { echo "expected success: $*"; return 1; }; }
 refuse() { if "$@" >/dev/null 2>&1; then echo "expected refusal: $*"; return 1; fi; }
 
 app_quit() {
-    osascript -e 'tell application id "com.cetuslab.macvm" to quit' >/dev/null 2>&1
+    M app quit --force >/dev/null 2>&1        # only called when no other VM runs
     local i; for i in $(seq 60); do [ -z "$(app_pid)" ] && return 0; sleep 1; done; return 1
 }
 app_up() { M clone no-such-vm x --snapshot s --disposable 2>&1 | grep -q "no VM named"; }    # the app answers
 app_open() {
-    open -a "$APP"
+    M app open >/dev/null 2>&1
     local i; for i in $(seq 60); do app_up && return 0; sleep 1; done; return 1
 }
 
@@ -208,7 +209,7 @@ t_quota() {
 
 t_ro_base() {
     [ -n "$RO_BASE" ] || { echo "RO_BASE not set"; return 77; }
-    local img="$LIB/$RO_BASE/disk0.qcow2" before after
+    local img="$VMS/$RO_BASE/disk0.qcow2" before after
     before=$(M debug qcow2 info "$img" | grep " name=$SNAP ")
     need M clone "$RO_BASE" dt-ro --snapshot "$SNAP" --disposable >/dev/null || return 1
     M set dt-ro --memory 2 >/dev/null
@@ -261,7 +262,7 @@ t_crash_leftovers() {
 for v in dt-a dt-b dt-c dt-d dt-ro dt-x; do exists $v && { echo "$v exists: remove it first"; exit 2; }; done
 M clone "$BASE" dt-probe --snapshot "$SNAP" --disposable >/dev/null 2>&1 && M delete dt-probe >/dev/null 2>&1 \
     || { echo "Scriptable MacVM (this version) must be running"; exit 2; }
-SAVED_CACHE_YAML=$( [ -f "$LIB/cache.yaml" ] && cat "$LIB/cache.yaml" )
+SAVED_CACHE_YAML=$( [ -f "$LIB/config/cache.yaml" ] && cat "$LIB/config/cache.yaml" )
 trap 'cleanup; exit 130' INT TERM
 ROOT0=$(root_entries)
 echo "checksumming $BASE…"; BASE_SUM=$(base_sum)

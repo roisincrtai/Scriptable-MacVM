@@ -19,7 +19,8 @@ struct VMSettings: Codable {
     var diskBytes: UInt64
     /// Sizes of any additional disks: disk1.qcow2, disk2.qcow2, …
     var extraDiskBytes: [UInt64]?
-    /// Disks served by an external NBD server (nbd://HOST[:PORT]/EXPORT or
+    /// Attached disks macvm does not own: raw image files on the host and
+    /// disks of external NBD servers (nbd://HOST[:PORT]/EXPORT or
     /// nbd+unix:///EXPORT?socket=PATH), attached after the qcow2 disks.
     var nbdDisks: [NBDDiskRecord]?
     /// File and RAM disks macvm makes for this VM (ExtraDisks.swift),
@@ -114,9 +115,13 @@ struct GuestAccount: Codable {
     }
 }
 
+/// A disk macvm attaches but does not own: a raw image file on the host
+/// (`file://` URL) or a disk of an external NBD server.  `label` is the
+/// guest's serial number for it (nil for disks attached before labels).
 struct NBDDiskRecord: Codable, Hashable {
     var url: String
     var readOnly: Bool
+    var label: String?
 }
 
 struct ShareRecord: Codable, Hashable {

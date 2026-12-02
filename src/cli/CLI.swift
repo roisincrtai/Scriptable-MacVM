@@ -84,11 +84,17 @@ enum CLI {
                                          0.0.0.0 (reachable from other machines); applies at once
       network forward remove HOSTPORT [--udp] | list
                                              DHCP reservation (a VM's MAC sets that VM's address)
-      disk NAME attach PATH|URL [--ro] | detach PATH|URL
-                                         an extra disk after the VM's own disks (VM stopped; next
-                                         boot): a raw image file on the host (mkfile -n 2g PATH),
-                                         attached directly, or a disk from an external NBD server
-                                         (nbd://HOST[:PORT]/EXPORT or nbd+unix:///EXPORT?socket=PATH)
+      disk NAME attach PATH|URL [--ro] [--name LABEL] | detach LABEL|PATH|URL
+                                         a disk macvm does not own, after the VM's own disks (VM
+                                         stopped, disposable clones too; next boot), with LABEL as
+                                         serial (default img1, nbd1, …): a raw image file on the host
+                                         (mkfile -n 2g PATH; a regular file outside the VM folders and
+                                         lazy_cache), attached directly, or a disk from an external
+                                         NBD server (nbd://HOST[:PORT]/EXPORT or
+                                         nbd+unix:///EXPORT?socket=PATH).  macvm never deletes an
+                                         attached image (stop, delete, app quit); a disposable
+                                         clone's attachment lives in the app's memory.  An image
+                                         is used read-write by one running VM at a time
       disk NAME list | add GB | compact      qcow2 disks (add, compact: VM stopped); compact gives
                                              back host space of zeroed and freed clusters
       disk NAME add-file SIZE [--name LABEL] | add-ram SIZE [--name LABEL] | remove LABEL
@@ -109,6 +115,11 @@ enum CLI {
                                              boot NAME in this process instead of the app (if the
                                              private network is taken by another process, on the
                                              framework's NAT: no fixed address, no port forwards)
+
+    App
+      app open                               launch Scriptable MacVM (if it is not running)
+      app quit [--force]                     quit it; refused while VMs run, unless --force (powers
+                                             them off; disposable clones are gone, lazy_cache deleted)
 
     Snapshots (macvm's own: qcow2 internal snapshots + NVRAM + machine state)
       snapshot NAME list [--json]
@@ -183,6 +194,7 @@ enum CLI {
             case "ip": try ip(&parser)
             case "set": try set(&parser)
             case "disk": try disk(&parser)
+            case "app": try appCommand(&parser)
             case "import": try importImage(&parser)
             case "share": try share(&parser)
             case "run": try run(&parser)
@@ -217,6 +229,47 @@ enum CLI {
         let reply = try AppClient.request(request)
         guard reply.ok else { throw MacVMError(reply.message ?? "\(request.cmd.rawValue) failed") }
         return reply
+    }
+
+    /// app() for a request an older app does not know (it closes the
+    /// connection without a reply).
+    @discardableResult
+    static func appNewer(_ request: AppRequest, _ what: String) throws -> AppReply {
+        do { return try app(request) } catch let e as MacVMError where "\(e)".contains("no reply from the MacVM app") {
+            throw MacVMError("the running Scriptable MacVM is an older version that cannot \(what): quit it and open this build")
+        }
+    }
+
+    /// `app open` / `app quit [--force]`.
+    private static func appCommand(_ p: inout ArgParser) throws {
+        let action = try p.required("open|quit")
+        switch action {
+        case "open", "launch":
+            try p.finish()
+            if AppClient.isAppRunning { return print("Scriptable MacVM is running") }
+            try ensureApp()
+            print("Scriptable MacVM is running")
+        case "quit":
+            let force = p.flag("--force")
+            try p.finish()
+            guard AppClient.isAppRunning else { return print("Scriptable MacVM is not running") }
+            let ids = [Bundle.main.bundleIdentifier ?? "com.cetuslab.macvm", "com.cetuslab.macvm"]
+            let before = Set(NSWorkspace.shared.runningApplications.filter { ids.contains($0.bundleIdentifier ?? "") }.map(\.processIdentifier))
+            let reply: AppReply
+            do { reply = try app(AppRequest(cmd: .quit, force: force)) } catch let e as MacVMError where "\(e)".contains("no reply from the MacVM app") {
+                throw MacVMError("the running Scriptable MacVM is an older version without `app quit`: quit it from its menu (Scriptable MacVM › Quit)")
+            }
+            print(reply.message ?? "quitting")
+            // Done when the app has gone: its socket and its process.
+            for _ in 0..<300 {
+                let alive = before.contains { kill($0, 0) == 0 }
+                if !AppClient.isAppRunning && !alive { return print("Scriptable MacVM has quit") }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            throw MacVMError("Scriptable MacVM did not quit within 60 s")
+        default:
+            throw MacVMError("app actions: open, quit [--force]")
+        }
     }
 
     /// Launches MacVM.app (this binary's bundle) if its control socket is
@@ -827,8 +880,14 @@ enum CLI {
                 print("disk\(i)\tqcow2\t\(formatBytes(size))\t\(settings.linked == nil ? formatBytes(UInt64(used)) + " used" : "linked")\(i == 0 ? "\tboot" : "")")
             }
             for d in settings.nbdDisks ?? [] {
-                let u = URL(string: d.url)
-                print(u?.isFileURL == true ? "\(u!.path)\timage\(d.readOnly ? "\t(ro)" : "")" : "\(d.url)\tnbd\(d.readOnly ? "\t(ro)" : "")")
+                // label, kind, size, where (not owned by macvm: never deleted by it)
+                let ro = d.readOnly ? "\t(ro)" : ""
+                if let u = URL(string: d.url), u.isFileURL {
+                    let size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? UInt64).map { formatBytes($0) } ?? "missing"
+                    print("\(d.label ?? "-")\timage\t\(size)\t\(u.path)\(ro)")
+                } else {
+                    print("\(d.label ?? "-")\tnbd\t-\t\(d.url)\(ro)")
+                }
             }
             for d in settings.extraDiskList {
                 let place = d.kind == .ram ? "memory, emptied at stop"
@@ -859,15 +918,35 @@ enum CLI {
             }
         case "attach":
             let readOnly = p.flag("--ro")
-            let url = try p.required("URL")
+            let label = try p.value("--name")
+            let spec = try p.required("PATH|URL")
             try p.finish()
-            try VMOps.attachNBD(Library.bundle(name), url: url, readOnly: readOnly)
-            print("attached \(url)\(readOnly ? " (read-only)" : ""); it appears in the guest at the next boot")
+            // Paths are resolved here, where they were typed.
+            let url = try VMOps.normalizeAttachment(spec)
+            if AppClient.isAppRunning {
+                print(try appNewer(AppRequest(cmd: .diskAttach, name: name, attach: NBDDiskRecord(url: url, readOnly: readOnly, label: label)),
+                                   "attach disks").message ?? "ok")
+            } else {
+                let rec = try VMOps.attachNBD(Library.bundle(name), url: url, readOnly: readOnly, label: label)
+                let what = URL(string: rec.url).map { $0.isFileURL ? $0.path : rec.url } ?? rec.url
+                print("attached \(what) as \(rec.label ?? "?")\(rec.readOnly ? " (read-only)" : ""); in the guest from the next start"
+                      + " (Linux: /dev/disk/by-id/virtio-\(rec.label ?? "?"))")
+            }
         case "detach":
-            let url = try p.required("URL")
+            var spec = try p.required("LABEL|PATH|URL")
             try p.finish()
-            try VMOps.detachNBD(Library.bundle(name), url: url)
-            print("detached \(url)")
+            if !spec.contains("://") && (spec.contains("/") || spec.hasPrefix("~") || spec.hasPrefix(".")) {
+                // A path: absolute, symbolic links resolved if it still exists.
+                let expanded = (spec as NSString).expandingTildeInPath
+                let absolute = expanded.hasPrefix("/") ? expanded : FileManager.default.currentDirectoryPath + "/" + expanded
+                spec = ((try? ExternalImages.canonicalExisting(absolute)) ?? URL(fileURLWithPath: absolute).standardizedFileURL).absoluteString
+            }
+            if AppClient.isAppRunning {
+                print(try appNewer(AppRequest(cmd: .diskDetach, name: name, detach: spec), "detach disks").message ?? "ok")
+            } else {
+                let rec = try VMOps.detachNBD(Library.bundle(name), url: spec)
+                print("detached \(rec.label ?? URL(string: rec.url)?.path ?? rec.url)")
+            }
         case "add":
             guard let gb = Int(try p.required("GB")), gb > 0 else { throw MacVMError("disk add expects a size in GB") }
             try p.finish()
@@ -884,7 +963,7 @@ enum CLI {
                 print(try VMOps.compact(Library.bundle(name)))
             }
         default:
-            throw MacVMError("disk actions: list, add GB, add-file SIZE, add-ram SIZE, remove LABEL, compact, attach PATH|URL [--ro], detach PATH|URL")
+            throw MacVMError("disk actions: list, add GB, add-file SIZE, add-ram SIZE, remove LABEL, compact, attach PATH|URL [--ro] [--name LABEL], detach LABEL|PATH|URL")
         }
     }
 

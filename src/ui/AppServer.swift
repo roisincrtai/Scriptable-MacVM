@@ -60,6 +60,21 @@ final class AppServer {
         if r.cmd == .list { return reply(AppReply(ok: true, vms: library.summaries())) }
         if r.cmd == .disposables { return reply(AppReply(ok: true, disposables: DisposableRegistry.shared.all)) }
 
+        if r.cmd == .quit {
+            // Refused while VMs run (other people's VMs may be among them),
+            // unless forced: then they are powered off, as at any quit.
+            let busy = library.controllers.filter { $0.isRunningHere || $0.isInstalling }
+            if !busy.isEmpty && r.force != true {
+                return fail(MacVMError("\(busy.count) VM\(busy.count == 1 ? " is" : "s are") running (\(busy.map(\.name).joined(separator: ", "))): "
+                    + "stop \(busy.count == 1 ? "it" : "them") first, or quit with --force to power \(busy.count == 1 ? "it" : "them") off"))
+            }
+            reply(AppReply(ok: true, message: "quitting Scriptable MacVM (pid \(getpid()))"))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                AppDelegate.quitWithoutAsking = true
+                NSApp.terminate(nil)
+            }
+            return
+        }
         if r.cmd == .networkShow { return reply(AppReply(ok: true, message: NetworkReport.text())) }
         if r.cmd == .networkSet {
             guard let config = r.networkConfig else { return fail(MacVMError("missing network settings")) }
@@ -104,6 +119,21 @@ final class AppServer {
                 let added = c.settings?.extraDiskList.last
                 ok("added \(d.kind.rawValue) disk \(added?.label ?? d.label) (\(formatBytes(d.bytes))); in the guest from the next start"
                    + " (Linux: /dev/disk/by-id/virtio-\(added?.label ?? d.label))")
+            } catch { fail(error) }
+        case .diskAttach:
+            guard let d = r.attach else { return fail(MacVMError("missing disk")) }
+            do {
+                let rec = try c.attachDisk(url: d.url, readOnly: d.readOnly, label: d.label)
+                let what = URL(string: rec.url).map { $0.isFileURL ? $0.path : rec.url } ?? rec.url
+                ok("attached \(what) as \(rec.label ?? "?")\(rec.readOnly ? " (read-only)" : ""); in the guest from the next start"
+                   + " (Linux: /dev/disk/by-id/virtio-\(rec.label ?? "?"))"
+                   + (c.bundle.isDisposableClone ? "; recorded in memory only, the image is never deleted" : ""))
+            } catch { fail(error) }
+        case .diskDetach:
+            guard let spec = r.detach else { return fail(MacVMError("missing disk")) }
+            do {
+                let rec = try c.detachDisk(spec)
+                ok("detached \(rec.label ?? URL(string: rec.url)?.path ?? rec.url)")
             } catch { fail(error) }
         case .diskRemoveExtra:
             guard let d = r.extraDisk else { return fail(MacVMError("missing disk")) }
@@ -167,7 +197,7 @@ final class AppServer {
             do { ok(try c.addShare(spec: r.share ?? "")) } catch { fail(error) }
         case .shareRemove:
             do { try c.removeShare(r.share ?? ""); ok("removed share \(r.share ?? "")") } catch { fail(error) }
-        case .ping, .list, .create, .networkShow, .networkSet, .disposables:
+        case .ping, .list, .create, .networkShow, .networkSet, .disposables, .quit:
             break
         }
     }

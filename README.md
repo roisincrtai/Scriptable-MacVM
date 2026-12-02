@@ -42,7 +42,16 @@ Signing is ad-hoc; the virtualization entitlement needs no developer account.
 The app icon is one of the designs in `src/share/icon/` (`MACVM_ICON=…svg` picks
 another).
 
+An ad-hoc signature changes with every build, so macOS asks again whether
+the rebuilt app may access the Documents folder (where the library lives).
+Until someone allows it, the first launch hangs and the CLI gets no answer
+from the app: look for the privacy prompt.
+
+To install a new build, quit the running app first (`macvm app quit` once no
+VM runs; the build replaces the app bundle), build, then `macvm app open`.
+
 ## The library
+
 
 `~/Documents/macvm/` (or `MACVM_HOME`):
 
@@ -121,6 +130,7 @@ $M cache set --total 4G --per-vm 1G     # RAM for disposable clones' write cache
 $M machines [--json]                    # every VM and snapshot: type, CPUs, disks, host space, state
 $M rename dev2 dev-b; $M delete dev-b
 $M snapshot dev rename clean base-clean
+$M app quit                             # refused while VMs run (--force powers them off); app open
 $M network show                         # mode, subnet, DHCP, every VM's address
 $M network set --mode nat|bridged[:en0] # for all VMs
 $M network set --subnet 172.16.5.0/24 --range 172.16.5.10-172.16.5.99 --lease 3600
@@ -128,7 +138,8 @@ $M network reserve aa:bb:cc:dd:ee:ff 172.16.0.50 --name printer
 $M network forward add dev 445 --host-port 1445 --note smb   # host 127.0.0.1:1445 → dev:445
 $M network forward add dev 5000-5010 --bind 0.0.0.0 --udp
 $M network forward list | remove 1445
-$M disk dev attach ~/disks/d0.img          # a raw image file (mkfile -n 2g ...) as an extra disk
+$M disk dev attach ~/disks/d0.img --name d0   # a raw image file (mkfile -n 2g ...) macvm does not own
+$M disk dev detach d0                      # by label, path or URL; the image stays
 $M disk dev add-file 8G --name zpool0      # a sparse image macvm owns, guest serial "zpool0"
 $M disk dev add-ram 2G --name zil          # a disk in memory, emptied at every stop
 $M disk dev list; $M disk dev remove zpool0
@@ -199,12 +210,33 @@ disks and attached image files / NBD disks:
   if all RAM disks together would exceed the limit (default a quarter of the
   host's memory, at most half; Hardware page or `cache set --ram-disks`). A VM with RAM disks
   cannot be suspended or live-snapshotted.
-
 The guest sees them after the VM's own disks and attached disks, in the
 order added (then a Linux guest's seed), each with its label as serial
 number: on Linux, `/dev/disk/by-id/virtio-LABEL`. Labels are 1–20 letters,
 digits, `.`, `_` or `-`. Clones do not inherit them, and snapshots do not
 include file disks.
+
+### Attached images
+
+`disk attach PATH|URL [--ro] [--name LABEL]` gives a VM (stopped) a disk
+macvm does not own: a raw image file on the host, attached directly, or a
+disk of an external NBD server. The guest sees it after the VM's own disks
+and before the extra disks, with LABEL (default `img1`, `nbd1`, …) as serial.
+`disk detach LABEL|PATH|URL` removes it. macvm never creates, changes or
+deletes an attached image: not when the VM stops, not when it is deleted,
+not when the app quits; only the attachment goes.
+
+* Disposable clones take them too (before they start, through the app):
+  the attachment is kept only in the app's memory and is gone with the
+  clone. This is how one set of image files moves between guests, e.g. a
+  Linux clone makes ZFS pools on them, stops, and a macOS clone imports them.
+* An image must be a regular file (symbolic links are resolved), a non-zero
+  multiple of 512 bytes, and outside every VM folder and `lazy_cache`.
+* While a VM runs, an image it uses read-write cannot be used by another
+  running VM, and one it uses read-only can be shared read-only only; the
+  second start is refused, naming the VM that has it.
+* Virtualization cannot add a disk to a running VM: attach and detach need
+  the VM stopped.
 
 ### Network
 
@@ -372,7 +404,10 @@ Both product scripts below drive the running app (`macvm start/stop`).
 `src/tests/product/extra-disks.sh` runs disposable and linked clones with file
 and RAM disks: guest order and serials, data patterns, a guest reboot, what
 is kept or emptied at stop, deletion of image files (stop, power-off,
-`disk remove`, VM delete), the RAM-disk limit, refusals and share parsing.
+`disk remove`, VM delete), the RAM-disk limit, refusals and share parsing;
+and attached images: attach to a defined disposable clone, data kept in the
+image after its stop and seen by a second clone, one read-write user at a
+time, refused places, the image kept through VM delete and app quit.
 `src/tests/product/disposable-tests.sh` checks that disposable clones exist only
 in memory (no file at creation; gone, with nothing left, after a stop or a
 power-off; gone and `lazy_cache` deleted when the app quits; crash leftovers

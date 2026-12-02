@@ -117,11 +117,14 @@ enum ExtraDisks {
             var list = s.extraDiskList
             let label = wanted ?? {
                 var n = 1
-                while list.contains(where: { $0.label == "\(kind.rawValue)\(n)" }) { n += 1 }
+                while list.contains(where: { $0.label == "\(kind.rawValue)\(n)" })
+                        || (s.nbdDisks ?? []).contains(where: { $0.label == "\(kind.rawValue)\(n)" }) { n += 1 }
                 return "\(kind.rawValue)\(n)"
             }()
             try validate(label: label)
-            guard !list.contains(where: { $0.label == label }) else { throw MacVMError("\(bundle.name) already has a disk labelled \(label)") }
+            guard !list.contains(where: { $0.label == label }), !(s.nbdDisks ?? []).contains(where: { $0.label == label }) else {
+                throw MacVMError("\(bundle.name) already has a disk labelled \(label)")
+            }
             if kind == .ram, s.ramDiskBytes + bytes > limit {
                 throw MacVMError("\(bundle.name)'s RAM disks would need \(formatBytes(s.ramDiskBytes + bytes)), "
                                  + "more than the RAM-disk limit of \(formatBytes(limit))")

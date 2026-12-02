@@ -33,6 +33,7 @@ struct AppRequest: Codable {
         case clone, delete, rename, snapshotRename
         case networkShow, networkSet
         case disposables, diskAddExtra, diskRemoveExtra
+        case diskAttach, diskDetach, quit
     }
     var cmd: Command
     var name: String?
@@ -56,6 +57,10 @@ struct AppRequest: Codable {
     var disposable: Bool?
     /// diskAddExtra / diskRemoveExtra: the disk (an empty label: automatic).
     var extraDisk: ExtraDisk?
+    /// diskAttach: the disk (url already canonical; no label: automatic).
+    var attach: NBDDiskRecord?
+    /// diskDetach: the attached disk's label, canonical path or URL.
+    var detach: String?
 }
 
 struct InstallProgress: Codable {

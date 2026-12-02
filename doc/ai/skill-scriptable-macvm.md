@@ -45,6 +45,10 @@ Everything below is a `macvm` command. Get the authoritative syntax with
   emptied at every stop). The guest sees them after its own disks, in order,
   with the label as serial (Linux: `/dev/disk/by-id/virtio-d0`). A disposable
   clone's file disks exist only while it runs.
+- **Attached images** (`$M disk VM attach PATH [--ro] [--name LABEL]`, VM
+  stopped): a raw image file macvm does not own and never deletes. Works for
+  disposable clones too (recorded in the app's memory), so one set of image
+  files can go from one guest to the next: see section 7.
 - **A clone is a separate machine:** new machine identifier (serial number,
   platform UUID), new MAC, its own private IP, its own computer name.
 - **A clone boots afresh** (the base's live memory state belongs to the base's
@@ -278,6 +282,25 @@ disks. Virtualization.framework's NBD client runs on the host, so the URL is
 seen from the host: `127.0.0.1` for a server on the Mac, or another guest's
 NAT address. `nbd+unix:///EXPORT?socket=PATH` works too. The server must be
 running before the VM boots.
+
+### Move a disk set between guests (e.g. ZFS pools from Linux to macOS)
+
+```bash
+D=~/Documents/macvm/work/compat-disks/set1; mkdir -p "$D"
+for i in 0 1 2; do mkfile -n 1g "$D/d$i.img"; done   # outside VM folders and lazy_cache
+$M clone linux-base lx --snapshot clean --disposable
+for i in 0 1 2; do $M disk lx attach "$D/d$i.img" --name d$i; done   # before the start
+$M start lx                     # Linux: /dev/disk/by-id/virtio-d0 …
+# … create the pools, export them …
+$M stop lx                      # lx is gone; the image files stay
+$M clone base mac --snapshot clean --disposable
+for i in 0 1 2; do $M disk mac attach "$D/d$i.img" --name d$i; done
+$M start mac
+```
+
+An image is used read-write by one running VM at a time (a second start is
+refused); attach and detach need the VM stopped. Delete the image files
+yourself when done: macvm never does.
 
 ### A guest that stopped responding
 
