@@ -13,6 +13,7 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
     /// Shares currently presented to the guest (boot shares + live mounts).
     private(set) var shares: [SharedFolder]
     let vm: VZVirtualMachine
+    private var hardwareProviders: [AnyObject] = []
     /// nil when live snapshots work with this configuration.
     let liveSnapshotProblem: String?
     let startedAt = Date()
@@ -108,6 +109,11 @@ final class VMSession: NSObject, VZVirtualMachineDelegate {
                                      extra: (restoringSnapshot == nil && !resumingSuspended) ? extraShares : [])
         let config = try makeConfiguration(bundle: bundle, settings: settings, shares: shares,
                                            storage: try disks.storageDevices())
+        let manifest = bundle.url.appendingPathComponent("Hardware.json")
+        if FileManager.default.fileExists(atPath: manifest.path) {
+            guard #available(macOS 27, *) else { throw MacVMError("Custom hardware requires macOS 27") }
+            hardwareProviders = try HardwarePlugin.install(manifest, on: config)
+        }
         var problem: String?
         do { try config.validateSaveRestoreSupport() } catch { problem = "\(error)" }
         if settings.disposable != nil { problem = "a disposable clone keeps no state" }
