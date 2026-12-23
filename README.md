@@ -19,6 +19,8 @@ framework, the YAML library and the image downloader are implemented here.
 
 Guests: macOS on ARM64. Linux and Windows ARM64 guests are planned.
 
+On macOS 27, a VM can present [custom PCI devices](doc/Hardware.md) backed by external hardware providers on the Mac.
+
 ## Build
 
 ```bash
